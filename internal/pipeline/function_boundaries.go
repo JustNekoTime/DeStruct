@@ -53,12 +53,14 @@ func computeOutlinedContexts(
 			}
 		}
 		regs := arm64lift.CallerContextRegs(prefix)
+		gpr := arm64lift.CallerGPRContext(prefix)
 		vec := arm64lift.CallerVectorContext(prefix)
 		stack := arm64lift.CallerStackUsed(prefix)
 		link := arm64lift.ReadsLinkRegister(prefix)
-		if len(regs) > 0 || len(vec) > 0 || stack || link {
+		if len(regs) > 0 || len(gpr) > 0 || len(vec) > 0 || stack || link {
 			out[c.addr] = arm64lift.OutlinedContext{
 				Regs:  regs,
+				GPR:   gpr,
 				Vec:   vec,
 				Stack: stack,
 				Link:  link,

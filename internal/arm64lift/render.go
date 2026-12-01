@@ -228,6 +228,7 @@ func WriteCFilePreamble(w io.Writer, sourceName string) {
 	io.WriteString(w, "extern unsigned char ds_tls[];\n")
 	io.WriteString(w, "#define DS_TLS_BASE ((uintptr_t)(ds_tls + 0x8000))\n")
 	io.WriteString(w, "extern uint64_t ds_outlined_ctx[10];\n")
+	io.WriteString(w, "extern uint64_t ds_outlined_gpr[19];\n")
 	io.WriteString(w, "extern uint64_t ds_outlined_vec[32];\n")
 	io.WriteString(w, "extern unsigned char ds_outlined_stack[];\n")
 	io.WriteString(w, "extern uint64_t DS_TARGET(uintptr_t);\n")
@@ -592,7 +593,8 @@ func (r *cRenderer) useVar(raw string) string {
 	}
 	// ds_outlined_* names are extern globals declared by the preamble,
 	// not synthesized locals.
-	if raw == dsOutlinedCtx || raw == dsOutlinedVec || raw == dsOutlinedSP || raw == dsOutlinedFP {
+	if raw == dsOutlinedCtx || raw == dsOutlinedGPR || raw == dsOutlinedVec ||
+		raw == dsOutlinedSP || raw == dsOutlinedFP {
 		r.varNames[raw] = raw
 		r.origByMapped[raw] = raw
 		r.usedOrig[raw] = true
@@ -1397,6 +1399,9 @@ func (r *cRenderer) expr(e ir.Expr) string {
 		if lv, ok := v.Array.(*ir.LocalVar); ok && v.Width == 8 {
 			if lv.Name == dsOutlinedCtx {
 				return dsOutlinedCtx + "[" + r.expr(v.Index) + "]"
+			}
+			if lv.Name == dsOutlinedGPR {
+				return dsOutlinedGPR + "[" + r.expr(v.Index) + "]"
 			}
 			if lv.Name == dsOutlinedVec {
 				return dsOutlinedVec + "[" + r.expr(v.Index) + "]"

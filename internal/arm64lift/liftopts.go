@@ -99,6 +99,10 @@ type LiftOptions struct {
 	// body so the generated C no longer treats them as zero.
 	OutlinedContextRegs []string
 
+	// OutlinedGPR lists caller-saved x1..x18 registers inherited by a
+	// full register-save helper. The lifter loads them from ds_outlined_gpr.
+	OutlinedGPR []string
+
 	// OutlinedVec lists double-precision SIMD registers inherited from
 	// the dispatcher. The lifter loads them from ds_outlined_vec.
 	OutlinedVec []string

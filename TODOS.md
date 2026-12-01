@@ -292,6 +292,16 @@ mistaken for hidden context. The zero-argument verify profile remains
 faults; the improvement is in recompiled context contents, which the
 return-value oracle does not observe.
 
+Sprint 19 (2026-11-25) is complete:
+full GPR context for register-save helpers. A helper that stores at least
+24 integer registers to caller-provided memory is detected as a
+context-save routine; its caller's x1..x18 values are saved in
+`ds_outlined_gpr[19]` and rebound at entry. x0 stays the helper's pointer
+argument. Ordinary outlined entries do **not** inherit x1..x18, so normal
+argument and temporary registers are not overwritten. Together with the
+existing arrays this covers x1..x30, sp/x29, and d0..d31 for the
+`sub_94435c`-style save helper.
+
 - [x] Optional Unicorn backend behind the `unicorn` build tag
       (`make unicorn build-unicorn`).
 - [x] `elf emulate` with image/relocation/import setup.
@@ -314,10 +324,10 @@ return-value oracle does not observe.
       first `ret`).
 - [x] Propagate x30 and SIMD context for context-save helpers
       (`DS_RETURN_ADDRESS`, `ds_outlined_vec`).
+- [x] Propagate x1..x18 for full register-save helpers
+      (`ds_outlined_gpr`).
 - [ ] Reconstruct jump-table switches whose case bodies branch back into
       the dispatcher (e.g. `sub_94242c`).
-- [ ] Propagate x1..x18 for full register-save helpers; the current
-      context covers x19..x30, sp/x29 and d0..d31.
 - [ ] Structured fuzzing with pointer/struct argument profiles.
 - [ ] Memory-effects comparison (writable image hash) in verify.
 

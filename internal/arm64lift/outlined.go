@@ -17,6 +17,7 @@ import (
 // Index i corresponds to x(19+i).
 const (
 	dsOutlinedCtx        = "ds_outlined_ctx"
+	dsOutlinedGPR        = "ds_outlined_gpr"
 	dsOutlinedVec        = "ds_outlined_vec"
 	dsOutlinedStackLabel = "DS_OUTLINED_STACK"
 	dsOutlinedStackSP    = "DS_OUTLINED_STACK_SP"
@@ -25,11 +26,13 @@ const (
 )
 
 // OutlinedContext describes the caller state an outlined entry inherits.
-// Regs lists callee-saved GPRs read before being written, Vec the
+// Regs lists callee-saved GPRs read before being written, GPR the
+// caller-saved x1..x18 set used by full register-save helpers, Vec the
 // double-precision SIMD registers, Stack inherited sp/x29, and Link an
 // inherited x30 return address.
 type OutlinedContext struct {
 	Regs  []string
+	GPR   []string
 	Vec   []string
 	Stack bool
 	Link  bool
@@ -39,6 +42,7 @@ type OutlinedContext struct {
 // lifting a dispatcher.
 type outlinedDispatch struct {
 	regs  []string
+	gpr   []string
 	vec   []string
 	stack bool
 	link  bool
@@ -47,6 +51,25 @@ type outlinedDispatch struct {
 var outlinedContextRegs = []string{
 	"x19", "x20", "x21", "x22", "x23",
 	"x24", "x25", "x26", "x27", "x28",
+}
+
+var outlinedGPRRegs = func() []string {
+	out := make([]string, 18)
+	for i := range out {
+		out[i] = "x" + strconv.Itoa(i+1)
+	}
+	return out
+}()
+
+func outlinedGPRIndex(reg string) int {
+	if len(reg) < 2 || reg[0] != 'x' {
+		return -1
+	}
+	n, err := strconv.Atoi(reg[1:])
+	if err != nil || n < 1 || n > 18 {
+		return -1
+	}
+	return n
 }
 
 var outlinedVectorRegs = func() []string {
@@ -131,6 +154,72 @@ func CallerVectorRegs(insns []native.DetailedInstruction) []string {
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return outlinedVectorIndex(out[i]) < outlinedVectorIndex(out[j])
+	})
+	return out
+}
+
+// IsGPRSaveHelper reports whether a block stores a large set of integer
+// registers to caller-provided memory - the setjmp/context-save shape
+// that needs the caller-saved x1..x18 set as well.
+func IsGPRSaveHelper(insns []native.DetailedInstruction) bool {
+	seen := make(map[int]bool)
+	for _, in := range insns {
+		if in.Mnemonic != "stp" && in.Mnemonic != "str" {
+			continue
+		}
+		toMemory := false
+		for _, op := range in.Operands {
+			if op.Type == native.OperandMem && op.Mem.Base != "sp" {
+				toMemory = true
+			}
+		}
+		if !toMemory {
+			continue
+		}
+		for _, op := range in.Operands {
+			if op.Type != native.OperandReg {
+				continue
+			}
+			reg := normalizeXReg(op.Reg)
+			if len(reg) < 2 || reg[0] != 'x' {
+				continue
+			}
+			if n, err := strconv.Atoi(reg[1:]); err == nil && n >= 0 && n <= 30 {
+				seen[n] = true
+			}
+		}
+	}
+	return len(seen) >= 24
+}
+
+// CallerGPRContext returns x1..x18 for a detected full register-save
+// helper. Ordinary outlined entries do not inherit caller-saved
+// argument/temporary registers.
+func CallerGPRContext(insns []native.DetailedInstruction) []string {
+	if !IsGPRSaveHelper(insns) {
+		return nil
+	}
+	unwritten := make(map[string]bool, len(outlinedGPRRegs))
+	for _, reg := range outlinedGPRRegs {
+		unwritten[reg] = true
+	}
+	var out []string
+	for _, in := range insns {
+		reads, writes := instructionRegAccess(in)
+		for _, reg := range outlinedGPRRegs {
+			if unwritten[reg] && reads[reg] {
+				out = append(out, reg)
+				delete(unwritten, reg)
+			}
+		}
+		for _, reg := range outlinedGPRRegs {
+			if writes[reg] {
+				delete(unwritten, reg)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return outlinedGPRIndex(out[i]) < outlinedGPRIndex(out[j])
 	})
 	return out
 }
@@ -443,6 +532,7 @@ func analyzeJumpTableContext(
 			continue
 		}
 		needed := make(map[string]bool)
+		neededGPR := make(map[string]bool)
 		neededVec := make(map[string]bool)
 		needStack := false
 		needLink := false
@@ -463,6 +553,9 @@ func analyzeJumpTableContext(
 				for _, reg := range ctx.Regs {
 					needed[reg] = true
 				}
+				for _, reg := range ctx.GPR {
+					neededGPR[reg] = true
+				}
 				for _, reg := range ctx.Vec {
 					neededVec[reg] = true
 				}
@@ -470,7 +563,7 @@ func analyzeJumpTableContext(
 				needLink = needLink || ctx.Link
 			}
 		}
-		if len(needed) == 0 && len(neededVec) == 0 && !needStack && !needLink {
+		if len(needed) == 0 && len(neededGPR) == 0 && len(neededVec) == 0 && !needStack && !needLink {
 			continue
 		}
 		regs := make([]string, 0, len(needed))
@@ -479,13 +572,25 @@ func analyzeJumpTableContext(
 				regs = append(regs, reg)
 			}
 		}
+		gpr := make([]string, 0, len(neededGPR))
+		for _, reg := range outlinedGPRRegs {
+			if neededGPR[reg] {
+				gpr = append(gpr, reg)
+			}
+		}
 		vec := make([]string, 0, len(neededVec))
 		for _, reg := range outlinedVectorRegs {
 			if neededVec[reg] {
 				vec = append(vec, reg)
 			}
 		}
-		out[in.Address] = outlinedDispatch{regs: regs, vec: vec, stack: needStack, link: needLink}
+		out[in.Address] = outlinedDispatch{
+			regs:  regs,
+			gpr:   gpr,
+			vec:   vec,
+			stack: needStack,
+			link:  needLink,
+		}
 	}
 	return out
 }
@@ -546,6 +651,22 @@ func (l *lifter) seedOutlinedContext() []ir.Stmt {
 			Value:  outlinedContextExpr(reg),
 		})
 		l.regs[reg] = &ir.LocalVar{Name: reg}
+		l.markWritten(reg)
+		l.regWidths[reg] = 64
+	}
+	for _, reg := range l.opts.OutlinedGPR {
+		if outlinedGPRIndex(reg) < 0 {
+			continue
+		}
+		name := l.regName(reg)
+		if lv, ok := l.regs[reg].(*ir.LocalVar); ok {
+			name = lv.Name
+		}
+		stmts = append(stmts, &ir.AssignStmt{
+			Target: &ir.LocalVar{Name: name},
+			Value:  outlinedGPRExpr(reg),
+		})
+		l.regs[reg] = &ir.LocalVar{Name: name}
 		l.markWritten(reg)
 		l.regWidths[reg] = 64
 	}
@@ -625,6 +746,7 @@ func directTargetNeedsOutlinedStack(insns []native.DetailedInstruction, targets 
 func (l *lifter) saveOutlinedTarget(ctx OutlinedContext) []ir.Stmt {
 	return l.saveOutlinedDispatch(outlinedDispatch{
 		regs:  ctx.Regs,
+		gpr:   ctx.GPR,
 		vec:   ctx.Vec,
 		stack: ctx.Stack,
 		link:  ctx.Link,
@@ -636,11 +758,53 @@ func (l *lifter) saveOutlinedTarget(ctx OutlinedContext) []ir.Stmt {
 // pointer/frame pointer into the shared outlined stack block.
 func (l *lifter) saveOutlinedDispatch(d outlinedDispatch) []ir.Stmt {
 	stmts := l.saveOutlinedContext(d.regs)
+	stmts = append(stmts, l.saveOutlinedGPR(d.gpr)...)
 	stmts = append(stmts, l.saveOutlinedVectors(d.vec)...)
 	if d.stack && l.outlinedStack {
 		stmts = append(stmts, l.saveOutlinedStack()...)
 	}
 	return stmts
+}
+
+// saveOutlinedGPR materializes and stores caller-saved x1..x18 state for
+// full register-save helpers.
+func (l *lifter) saveOutlinedGPR(regs []string) []ir.Stmt {
+	var stmts []ir.Stmt
+	for _, reg := range regs {
+		if outlinedGPRIndex(reg) < 0 {
+			continue
+		}
+		name, prefix := l.materializeReg(reg)
+		stmts = append(stmts, prefix...)
+		stmts = append(stmts, &ir.AssignStmt{
+			Target: outlinedGPRExpr(reg),
+			Value:  &ir.LocalVar{Name: name},
+		})
+	}
+	return stmts
+}
+
+// materializeReg ensures reg has a concrete C local name and returns it.
+func (l *lifter) materializeReg(reg string) (string, []ir.Stmt) {
+	val := l.regValue(reg)
+	l.consume(val)
+	name := l.regName(reg)
+	if lv, ok := val.(*ir.LocalVar); ok {
+		name = lv.Name
+	} else {
+		stmts := []ir.Stmt{&ir.AssignStmt{
+			Target: &ir.LocalVar{Name: name},
+			Value:  val,
+		}}
+		l.regs[reg] = &ir.LocalVar{Name: name}
+		l.markWritten(reg)
+		l.regWidths[reg] = 64
+		return name, stmts
+	}
+	l.regs[reg] = &ir.LocalVar{Name: name}
+	l.markWritten(reg)
+	l.regWidths[reg] = 64
+	return name, nil
 }
 
 // saveOutlinedVectors materializes and stores SIMD state for outlined
@@ -758,6 +922,19 @@ func outlinedContextExpr(reg string) ir.Expr {
 	}
 	return &ir.ArrayAccess{
 		Array: &ir.LocalVar{Name: dsOutlinedCtx},
+		Index: &ir.IntLit{Value: int64(idx)},
+		Width: 8,
+	}
+}
+
+// outlinedGPRExpr is the C expression for one caller-saved GPR slot.
+func outlinedGPRExpr(reg string) ir.Expr {
+	idx := outlinedGPRIndex(reg)
+	if idx < 0 {
+		return &ir.IntLit{Value: 0}
+	}
+	return &ir.ArrayAccess{
+		Array: &ir.LocalVar{Name: dsOutlinedGPR},
 		Index: &ir.IntLit{Value: int64(idx)},
 		Width: 8,
 	}

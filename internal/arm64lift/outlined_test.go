@@ -43,6 +43,42 @@ func TestCallerContextRegsIgnoresSpillAndLocalWrite(t *testing.T) {
 	}
 }
 
+func TestCallerGPRContext(t *testing.T) {
+	// A full context-save helper stores x0..x30.
+	var save []native.DetailedInstruction
+	for i := 0; i < 15; i++ {
+		save = append(save, native.DetailedInstruction{
+			Mnemonic: "stp",
+			Operands: []native.Operand{
+				{Type: native.OperandReg, Reg: fmt.Sprintf("x%d", 2*i)},
+				{Type: native.OperandReg, Reg: fmt.Sprintf("x%d", 2*i+1)},
+				{Type: native.OperandMem, Mem: native.MemOperand{Base: "x0"}},
+			},
+		})
+	}
+	save = append(save, native.DetailedInstruction{
+		Mnemonic: "str",
+		Operands: []native.Operand{
+			{Type: native.OperandReg, Reg: "x30"},
+			{Type: native.OperandMem, Mem: native.MemOperand{Base: "x0"}},
+		},
+	})
+	if got := CallerGPRContext(save); len(got) != 18 {
+		t.Fatalf("save helper GPR context = %v, want x1..x18", got)
+	}
+
+	// An ordinary function saving one argument does not inherit x1..x18.
+	ordinary := []native.DetailedInstruction{
+		{Mnemonic: "str", Operands: []native.Operand{
+			{Type: native.OperandReg, Reg: "x1"},
+			{Type: native.OperandMem, Mem: native.MemOperand{Base: "x0"}},
+		}},
+	}
+	if got := CallerGPRContext(ordinary); len(got) != 0 {
+		t.Fatalf("ordinary GPR context = %v, want none", got)
+	}
+}
+
 func TestCallerVectorContext(t *testing.T) {
 	// A context-save helper stores the full d0..d31 range.
 	var save []native.DetailedInstruction
@@ -93,6 +129,25 @@ func TestReadsLinkRegister(t *testing.T) {
 		}},
 	}) {
 		t.Fatal("ReadsLinkRegister counted a write")
+	}
+}
+
+func TestOutlinedGPRSeed(t *testing.T) {
+	insns := disassembleWords(t, 0x1000, []uint32{
+		0xf9000001, // str x1, [x0]
+		0xf9000008, // str x8, [x0]
+		0xd65f03c0, // ret
+	})
+	out := renderForTest(LiftFunctionWithOptions(insns, nil, nil, nil, nil, LiftOptions{
+		OutlinedGPR: []string{"x1", "x8"},
+	}))
+	for _, want := range []string{
+		"x1 = ds_outlined_gpr[1];",
+		"x8 = ds_outlined_gpr[8];",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("outlined GPR seed missing %q:\n%s", want, out)
+		}
 	}
 }
 
