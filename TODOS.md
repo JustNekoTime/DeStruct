@@ -50,6 +50,29 @@ beyond the eight ABI argument slots, quad-precision arithmetic and
 behavioral fidelity for split blocks that depended on a caller's
 callee-saved registers/stack.
 
+Sprint 20 (2026-12-07) is complete:
+condition/constant simplification (double negation, comparison
+inversion, De Morgan, truthiness, range-bound merging, integer
+folding, redundant `& 1` removal), jump-table switch reconstruction for
+the `adr` + narrow-table + `br` idiom (with duplicate cases grouped),
+BTI J/case-entry and cross-function branch-target recovery (0 unresolved
+`func_*` targets on `quazar_arm64`), and a self-contained recompile path:
+`.rodata`/`.data`/`.bss`/GOT/init arrays are emitted as generated C
+objects with `__attribute__((aligned(16)))`, relocations are replayed
+against those objects, split output shares one `ds_prelude.h`, and
+`image.bin`/`image.c` are gone. On `quazar_arm64`: 1860 lifted
+functions, 6 reconstructed switches, only 2 runtime-built-table `DS_TARGET` call sites left,
+1925 generated C files compile and link into an AArch64 executable, and
+the decompiled directory recompiles after being moved with no original
+ELF present. `manifest.json` + `ds_entry.c` run the reconstructed
+`.init_array` and ELF entry; the entry's `__libc_init` hook calls the real
+application main pointer. On `quazar_arm64` this executes the restored
+init/main code (without `--skip-init-array` it reaches the constructor
+chain; with it, roughly 227 KB into the game main) until an unavailable
+Android service is hit. Fixed along the way: `cmn` carry/unsigned
+conditions, post-indexed load/store access offsets and writeback
+assignments, and `.init_array` relocation targets.
+
 ### P1 — instruction coverage
 
 Sprint 1 (2026-11-19) is complete:

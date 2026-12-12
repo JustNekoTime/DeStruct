@@ -185,27 +185,32 @@ func (s *Session) commitTo(target string) error {
 	return nil
 }
 
-// reopen remaps the file after an in-place apply: the old mapping
-// references the replaced (unlinked) inode, and the disassembler's
-// cached header data would be stale.
+// reopen maps the replacement file after an in-place apply and clears the
+// caches derived from the previous image.
 func (s *Session) reopen() error {
+	img, err := OpenImage(s.img.Path)
+	if err != nil {
+		return err
+	}
+	st, err := os.Stat(img.Path)
+	if err != nil {
+		img.Close()
+		return err
+	}
+
 	if s.dis != nil {
 		s.dis.Close()
 		s.dis = nil
 	}
 	s.resolver = nil
-	img, err := OpenImage(s.img.Path)
-	if err != nil {
-		return err
-	}
+	s.funcs = nil
+	s.funcsBuilt = false
+	s.funcsErr = nil
+
 	old := s.img
 	s.img = img
-	old.Close()
-	st, err := os.Stat(img.Path)
-	if err != nil {
-		return err
-	}
 	s.openSig = fileSig{size: st.Size(), mtime: st.ModTime()}
+	old.Close()
 	return nil
 }
 

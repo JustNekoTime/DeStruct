@@ -174,7 +174,18 @@ RELRO, stack canary).`)
 		fmt.Println(`Usage: destruct elf recompile <decompiled_dir> -o <output_binary>
 
 Generates <decompiled_dir>/stubs.c for unresolved externs and links every
-.c file in the directory into a dummy executable with clang.`)
+.c file in the directory into an executable with clang. The decompiled
+directory is self-contained: reconstructed data lives in generated C
+objects, so no original ELF or image.bin is read.
+
+When the decompiler wrote manifest.json (or --entry is given), it also
+generates ds_entry.c: main() runs the reconstructed .init_array and calls
+the lifted ELF entry point; the entry's __libc_init hook invokes the real
+application main pointer with argc/argv/envp.
+
+Options:
+      --entry <name|0xaddr|none>  entry function (default: manifest.json)
+      --skip-init-array           do not run reconstructed constructors`)
 	case "elf emulate":
 		fmt.Println(`Usage: destruct elf emulate <file.so> <function|0xaddress> [options]
 

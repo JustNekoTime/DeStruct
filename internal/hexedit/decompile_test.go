@@ -115,6 +115,40 @@ func TestDecompileByAddrAndName(t *testing.T) {
 	t.Log("fixture exposes no named functions; name lookup not exercised")
 }
 
+func TestDecompileAfterApplyRefreshesFunctionIndex(t *testing.T) {
+	const oldName = "JNI_OnLoad"
+	const newName = "test_entry"
+	data, err := os.ReadFile(elfFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := bytes.Index(data, []byte(oldName+"\x00"))
+	if off < 0 {
+		t.Fatalf("fixture is missing symbol %q", oldName)
+	}
+	s, out := openInputSession(t, writeTemp(t, data), "", Options{Yes: true})
+	for _, command := range []string{
+		"decompile " + oldName,
+		fmt.Sprintf("patch f:0x%x %x", off, newName),
+		"apply",
+	} {
+		if _, err := execLine(t, s, command); err != nil {
+			t.Fatalf("%s: %v", command, err)
+		}
+	}
+
+	out.Reset()
+	if _, err := execLine(t, s, "decompile "+newName); err != nil {
+		t.Fatalf("decompile %s after apply: %v", newName, err)
+	}
+	if !strings.HasPrefix(out.String(), "// "+newName+" @ ") {
+		t.Fatalf("decompile output is missing the new name:\n%s", out)
+	}
+	if _, err := execLine(t, s, "decompile "+oldName); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("decompile %s after apply returned %v, want function not found", oldName, err)
+	}
+}
+
 func TestDecompileErrors(t *testing.T) {
 	raw, _ := openBufferSession(t, make([]byte, 0x40))
 	if _, err := execLine(t, raw, "decompile 0x0"); err == nil || !strings.Contains(err.Error(), "AArch64 ELF") {

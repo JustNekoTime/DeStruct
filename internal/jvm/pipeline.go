@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/destruct/destruct/internal/archivelimits"
@@ -204,13 +205,19 @@ func DecompileJARStreaming(path string, onClass func(cf *ClassFile, prog *ir.Pro
 // DecompileJARStreamingContext is DecompileJARStreaming with cancellation.
 // ctx is checked once per .class entry, so a Ctrl-C or API timeout aborts a
 // long archive at the next entry boundary and returns ctx.Err() instead of
-// continuing through the rest of the jar.
+// continuing through the rest of the jar. Nested class entries are visited
+// before their enclosing class so the generator can write the family together.
 func DecompileJARStreamingContext(ctx context.Context, path string, onClass func(cf *ClassFile, prog *ir.Program) error, onSkip func(entryName string, reason SkipReason, err error)) error {
 	r, err := archivelimits.Open(path)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
+
+	// '$' sorts before '.', so each nested class sorts before its owner.
+	slices.SortStableFunc(r.File, func(a, b *zip.File) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 
 	classes := 0
 	var budget archivelimits.ReadBudget

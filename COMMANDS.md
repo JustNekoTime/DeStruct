@@ -106,9 +106,10 @@ destruct js bundle.js -o bundle.deobf.js
 ```
 
 Runs the AST-based JavaScript deobfuscation pipeline: constant folding
-(`!0` → `true`, `![]` → `false`, `void 0` → `undefined`), IIFE unwrapping and
+(`!0` → `true`, `![]` → `false`, `!void 0` → `true`), IIFE unwrapping and
 `debugger` statement removal, then prints beautified JavaScript. The default
-output is `<input>.deobf.js` next to the input.
+output is `<input>.deobf.js` next to the input. The output preserves `void 0`
+expressions so they yield `undefined` even when the name is shadowed.
 
 The parser is treated as adversarial: malformed input and parser panics are
 reported as errors instead of crashing the process.
@@ -301,8 +302,8 @@ opt-in.
 
 **`elf recompile <decompiled_dir> -o <binary>`**: post-processes a split
 decompilation. Scans every `.c` file for unresolved `extern` declarations,
-generates `<decompiled_dir>/stubs.c` (libc wrappers, generic zero-return
-function stubs, variable stubs and a dummy `main`), then invokes:
+generates `<decompiled_dir>/stubs.c` (libc wrappers and generic zero-return
+function stubs), then invokes:
 
 ```
 clang -std=c11 -w -o <binary> <all .c files>
@@ -310,24 +311,33 @@ clang -std=c11 -w -o <binary> <all .c files>
 
 Split ELF decompilation also writes:
 
-- `image.bin` — the original load image (allocated section contents, gaps
-  zero-filled, bss zeroed);
-- `image.c` — an `.incbin` wrapper defining `ds_image`;
+- `ds_prelude.h` — the shared type/runtime preamble and extern
+  declarations included by every function file;
+- `ds_data_NNN.c` — reconstructed non-executable data objects (`.rodata`,
+  `.data`, `.bss`, GOT, init arrays, ...) as aligned C arrays keyed by
+  their original virtual addresses;
 - `ds_runtime.c` — zero-initialized TLS, outlined register/stack context
   and their helpers;
 - `ds_targets.c` — the indirect jump-table address-to-C resolver;
 - `image_relocs.c` — a constructor replaying `.rela.dyn` relative/GOT
-  relocations against that image at startup.
+  relocations against the generated data at startup.
 
-Absolute data addresses in the generated C render through
-`DS_ADDR(orig_va)` instead of a raw pointer, function-address arguments
-render as `&sub_*`/`&ext_*`, and data pointers in vtables/init arrays are
-rebased to host addresses before `main` runs. This makes global reads and
-writes land in the reconstructed image rather than an unmapped address.
+No executable bytes and no monolithic load image are emitted: data
+references render as `ds_rodata + offset` / other generated object
+expressions, function-address arguments render as `&sub_*`/`&ext_*`, and
+data pointers in vtables/init arrays are patched to those symbols before
+`main` runs. A decompiled directory is therefore self-contained; it can
+be moved and recompiled without the original ELF or any `image.bin`.
 
-The output binary is still a dummy executable (stubbed imports, dummy
-`main`) suitable for link-time and structural validation, not a functional
-reimplementation of the original application.
+If the decompiler wrote `manifest.json`, recompile also generates
+`ds_entry.c` with a real `main`: it runs the reconstructed `.init_array`
+constructors and calls the lifted ELF entry point, whose `__libc_init`
+hook invokes the application main pointer (replayed GOT relocation) with
+the host `argc/argv/envp`. Use `--entry <sub_...|0xaddr|none>` to choose
+or disable that entry point, and `--skip-init-array` to bypass
+constructors that depend on an Android runtime. Imports are still stubbed,
+so the binary executes restored code until it hits an unavailable Android
+service, but it is no longer a no-op `main`.
 
 **`elf emulate <file> <function|0xaddress>`** (AArch64, requires a build with
 Unicorn: `make unicorn build-unicorn`): loads the original ELF image and

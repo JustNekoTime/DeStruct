@@ -126,6 +126,23 @@ some_file.decompiled.c — не компилируемый C, а псевдо-C 
      `MetadataProvider` поверх твоего дампера — после этого имена полей/параметры
      подставляются автоматически (см. тест `TestLiftFunction_MetadataFieldName`).
 
+## 7.5. Рекомпил без оригинала (2026-12-07)
+
+[x] Убран `image.bin`/`image.c` и `DS_ADDR` в сгенерированном C.
+   - Данные (`.rodata`, `.data`, `.bss`, GOT, init arrays, ...) выводятся
+     как выровненные C-массивы `ds_data_NNN.c` с привязкой к исходным VA.
+   - `image_relocs.c` применяет `.rela.dyn` к этим массивам; указатели на
+     функции ведут на `sub_*`/`ext_*`.
+   - Split-режим использует общий `ds_prelude.h`; каждый файл функции —
+     `#include "ds_prelude.h"`.
+   - Jump-table switch'и восстанавливаются для `adr` + `ldrb/ldrh` +
+     `br` (дубликаты целей группируются), BTI J и cross-function
+     branch targets получают собственные C-символы; на quazar_arm64
+     больше нет `func_*`-заглушек; `DS_TARGET` остаётся только в двух диспетчерах с runtime-таблицами.
+   - Проверка: каталог decompiled переносится в другое место, `image.bin`
+     отсутствует, `elf recompile` собирает AArch64 executable без
+     оригинального ELF.
+
 ## 8. Вывод
 
 [x] `--emit-il2cpp-c` удалён. Генерация «идеально компилируемого C» с

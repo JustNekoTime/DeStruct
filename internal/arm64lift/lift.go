@@ -81,6 +81,14 @@ func buildCFG(instructions []native.DetailedInstruction) []*BasicBlock {
 		if target, ok := branchTarget(inst); ok {
 			leaders[target] = true
 		}
+		// A BTI J landing pad is a jump-table case entry. It has no
+		// direct branch incoming edge (the dispatcher reaches it through
+		// a table), so without marking it a leader the whole case body
+		// stays glued to the preceding fallthrough block and the switch
+		// reconstruction below cannot find it.
+		if inst.Mnemonic == "bti" && strings.Contains(inst.OpStr, "j") {
+			leaders[inst.Address] = true
+		}
 		if isAnyBranch(inst) && i+1 < len(instructions) {
 			leaders[instructions[i+1].Address] = true
 		}
@@ -650,93 +658,270 @@ func (l *lifter) liftBlockGraphDispatch(b *BasicBlock, byAddr map[uint64]*BasicB
 	return append(stmts, l.flushRemaining()...)
 }
 
-// tryLiftSwitch detects the standard AArch64 jump-table switch idiom:
+// tryLiftSwitch detects the two AArch64 jump-table switch idioms the
+// compiler emits for dense switches:
 //
-//	adrp	base, #jump_table_page
-//	add	base, base, #jump_table_off
-//	ldrsw	off, [base, index, lsl #2]
-//	add	target, off, base
-//	br	target
+//	adrp	table, #jump_table_page        adrp	table, #jump_table_page
+//	add	table, table, #off              add	table, table, #off
+//	ldrsw	off, [table, index, lsl #2]     adr	base, #case_base
+//	add	target, off, table              ldrh	off, [table, index, lsl #1]
+//	br	target                          add	target, base, off, lsl #2
+//	                                        br	target
 //
-// When the idiom is found and the table's entries can be read from the
-// binary, it emits an ir.SwitchStmt on the original index register with
-// one case per valid table entry, lifting each target block as the case
-// body. This is intentionally conservative: it only commits when at
-// least two case targets resolve to real basic blocks in the CFG.
+// The first form stores signed word offsets from the table itself. The
+// second stores unsigned byte/halfword case offsets from a code base that
+// is usually a BTI J landing pad. Both are recovered by reading the table
+// from the binary and mapping each entry to its CFG block; one switch
+// case is emitted per unique target, with duplicate entries grouped under
+// the same body. Refusing to commit when any entry is unresolved keeps
+// the reconstruction exact rather than a partial guess.
 func (l *lifter) tryLiftSwitch(b *BasicBlock, byAddr map[uint64]*BasicBlock, visited map[uint64]bool, loop *loopCtx) ([]ir.Stmt, bool) {
 	if l.dataReader == nil || len(b.Instructions) < 3 {
 		return nil, false
 	}
-	last := b.Instructions[len(b.Instructions)-1]
+	insns := b.Instructions
+	last := insns[len(insns)-1]
 	if last.Mnemonic != "br" || len(last.Operands) != 1 || last.Operands[0].Type != native.OperandReg {
 		return nil, false
 	}
-	targetReg := last.Operands[0].Reg
+	targetReg := normalizeXReg(last.Operands[0].Reg)
 
-	var baseReg, indexReg string
-	for i := len(b.Instructions) - 2; i >= 0; i-- {
-		inst := b.Instructions[i]
-		switch inst.Mnemonic {
-		case "add":
-			if len(inst.Operands) == 3 &&
-				inst.Operands[0].Type == native.OperandReg && inst.Operands[0].Reg == targetReg &&
-				inst.Operands[1].Type == native.OperandReg &&
-				inst.Operands[2].Type == native.OperandReg && inst.Operands[2].Reg == targetReg {
-				baseReg = inst.Operands[1].Reg
-			}
+	// Find the "add target, base, offset, lsl #2" that computes the
+	// branch destination. Both operand orders occur in practice.
+	addIdx := -1
+	var baseAddr uint64
+	var baseKnown bool
+	var offsetReg string
+	var scale int
+	for j := len(insns) - 2; j >= 0 && j >= len(insns)-12; j-- {
+		op := insns[j]
+		if op.Mnemonic != "add" || len(op.Operands) < 3 ||
+			op.Operands[0].Type != native.OperandReg ||
+			normalizeXReg(op.Operands[0].Reg) != targetReg ||
+			op.Operands[1].Type != native.OperandReg ||
+			op.Operands[2].Type != native.OperandReg {
+			continue
+		}
+		scale = op.Operands[2].ShiftValue
+		if len(op.Operands) == 4 && op.Operands[3].Type == native.OperandImm {
+			scale = int(op.Operands[3].Imm)
+		}
+		if op.Operands[2].ShiftType != 1 && len(op.Operands) != 4 { // AARCH64_SFT_LSL
+			scale = 0
+		}
+		if scale < 0 || scale > 4 {
+			continue
+		}
+		if addr, ok := constantRegValue(insns, j, normalizeXReg(op.Operands[1].Reg)); ok {
+			addIdx, baseAddr, baseKnown = j, addr, true
+			offsetReg = normalizeXReg(op.Operands[2].Reg)
+			break
+		}
+		if addr, ok := constantRegValue(insns, j, normalizeXReg(op.Operands[2].Reg)); ok {
+			addIdx, baseAddr, baseKnown = j, addr, true
+			offsetReg = normalizeXReg(op.Operands[1].Reg)
+			break
+		}
+	}
+	if addIdx < 0 || offsetReg == "" {
+		return nil, false
+	}
+
+	// Locate the table load feeding the offset register.
+	loadIdx := -1
+	tableBase := baseAddr
+	var tableKnown bool
+	loadWidth := 0
+	signed := false
+	var indexReg string
+	for j := addIdx - 1; j >= 0 && j >= addIdx-12; j-- {
+		op := insns[j]
+		switch op.Mnemonic {
 		case "ldrsw":
-			if len(inst.Operands) == 2 &&
-				inst.Operands[0].Type == native.OperandReg && inst.Operands[0].Reg == targetReg &&
-				inst.Operands[1].Type == native.OperandMem &&
-				inst.Operands[1].Mem.Index != "" &&
-				(baseReg == "" || inst.Operands[1].Mem.Base == baseReg) {
-				baseReg = inst.Operands[1].Mem.Base
-				indexReg = inst.Operands[1].Mem.Index
+			if len(op.Operands) != 2 || op.Operands[1].Type != native.OperandMem ||
+				normalizeXReg(op.Operands[0].Reg) != offsetReg {
+				continue
+			}
+			mem := op.Operands[1].Mem
+			loadIdx = j
+			loadWidth = 4
+			signed = true
+			indexReg = normalizeXReg(mem.Index)
+			if addr, ok := constantRegValue(insns, j, normalizeXReg(mem.Base)); ok {
+				tableBase, tableKnown = addr, true
+			}
+		case "ldrh", "ldrb":
+			if len(op.Operands) != 2 || op.Operands[1].Type != native.OperandMem ||
+				normalizeXReg(op.Operands[0].Reg) != offsetReg {
+				continue
+			}
+			mem := op.Operands[1].Mem
+			loadIdx = j
+			if op.Mnemonic == "ldrh" {
+				loadWidth = 2
+			} else {
+				loadWidth = 1
+			}
+			indexReg = normalizeXReg(mem.Index)
+			if addr, ok := constantRegValue(insns, j, normalizeXReg(mem.Base)); ok {
+				tableBase, tableKnown = addr, true
 			}
 		}
-	}
-	if baseReg == "" || indexReg == "" {
-		return nil, false
-	}
-	tableBase, ok := l.addrRegs[baseReg]
-	if !ok {
-		return nil, false
-	}
-
-	const maxCases = 64
-	var targets []uint64
-	for i := 0; i < maxCases; i++ {
-		data, ok := l.dataReader(tableBase+uint64(i*4), 4)
-		if !ok || len(data) < 4 {
+		if loadIdx >= 0 {
 			break
 		}
-		off := int32(binary.LittleEndian.Uint32(data))
-		target := uint64(int64(tableBase) + int64(off))
-		if _, exists := byAddr[target]; !exists {
-			break
-		}
-		targets = append(targets, target)
 	}
-	if len(targets) < 2 {
+	if loadIdx < 0 || indexReg == "" || !tableKnown || loadWidth == 0 {
+		return nil, false
+	}
+	if !baseKnown {
 		return nil, false
 	}
 
-	// Lift the prefix (adrp/add/ldrsw/add) so the index register's
-	// expression is available for the switch target.
-	stmts := l.run(b.Instructions[:len(b.Instructions)-1])
+	// Capture the switch expression before running the prefix: the
+	// ldrsw form overwrites the index register with the computed target.
+	switchTarget := l.regValue(indexReg)
+	if switchTarget == nil {
+		return nil, false
+	}
 
-	sw := &ir.SwitchStmt{Target: l.regValue(indexReg)}
-	for i, target := range targets {
-		body := l.liftSwitchCase(target, byAddr, visited, loop)
-		if body == nil {
-			body = []ir.Stmt{}
+	// The guard ("cmp idx, #upper; b.hi default") usually precedes the
+	// dispatch block, so the exact entry count has to come from the
+	// function's own instruction stream. Without a usable guard, fall
+	// back to reading until an entry stops resolving to a CFG block.
+	count := l.switchEntryCount(b.StartAddr, indexReg)
+	if count <= 0 {
+		count = 256
+	}
+	if count > 4096 {
+		count = 4096
+	}
+
+	type caseGroup struct {
+		target uint64
+		values []int64
+	}
+	var groups []caseGroup
+	seen := make(map[uint64]int)
+	for i := 0; i < count; i++ {
+		data, ok := l.dataReader(tableBase+uint64(i*loadWidth), loadWidth)
+		if !ok || len(data) < loadWidth {
+			if count == 256 {
+				break
+			}
+			return nil, false
+		}
+		var v uint64
+		switch loadWidth {
+		case 1:
+			v = uint64(data[0])
+		case 2:
+			v = uint64(binary.LittleEndian.Uint16(data))
+		case 4:
+			v = uint64(binary.LittleEndian.Uint32(data))
+		}
+		var target uint64
+		if signed {
+			target = uint64(int64(baseAddr) + (int64(int32(v)) << uint(scale)))
+		} else {
+			target = baseAddr + (v << uint(scale))
+		}
+		if target%4 != 0 {
+			if count == 256 {
+				break
+			}
+			return nil, false
+		}
+		if _, ok := byAddr[target]; !ok {
+			// Case bodies that the pipeline split into their own
+			// function candidate (common for BTI J tables) are still
+			// valid targets: the emitted case tails into that lifted
+			// function instead of falling back to a raw code pointer.
+			resolved := false
+			if l.resolver != nil {
+				_, resolved = l.resolver(target)
+			}
+			if !resolved {
+				if count == 256 {
+					break
+				}
+				return nil, false
+			}
+		}
+		if gi, ok := seen[target]; ok {
+			groups[gi].values = append(groups[gi].values, int64(i))
+			continue
+		}
+		seen[target] = len(groups)
+		groups = append(groups, caseGroup{target: target, values: []int64{int64(i)}})
+	}
+	if len(groups) < 2 {
+		return nil, false
+	}
+
+	// The prefix only computes the selector and table slot; its side
+	// effects are already represented by the switch itself.
+	_ = l.run(insns[:len(insns)-1])
+
+	sw := &ir.SwitchStmt{Target: switchTarget}
+	for _, g := range groups {
+		var body []ir.Stmt
+		if _, ok := byAddr[g.target]; ok {
+			body = l.liftSwitchCase(g.target, byAddr, visited, loop)
+			if body == nil {
+				return nil, false
+			}
+		} else {
+			call, ok := l.buildCall(g.target, true, true)
+			if !ok {
+				return nil, false
+			}
+			body = []ir.Stmt{&ir.ReturnStmt{Value: call}}
+		}
+		vals := make([]ir.Expr, len(g.values))
+		for i, v := range g.values {
+			vals[i] = &ir.IntLit{Value: v}
 		}
 		sw.Cases = append(sw.Cases, &ir.CaseClause{
-			Values: []ir.Expr{&ir.IntLit{Value: int64(i)}},
+			Values: vals,
 			Body:   &ir.Block{Statements: body},
 		})
 	}
-	return append(stmts, sw), true
+	return []ir.Stmt{sw}, true
+}
+
+// switchEntryCount finds the comparison bound that guards a jump-table
+// dispatch: the last "cmp index, #imm" before the dispatch block. The
+// table then has imm+1 entries (the guard branches to the default arm on
+// anything above). Returns 0 when no such guard is recognizable.
+func (l *lifter) switchEntryCount(dispatchAddr uint64, indexReg string) int {
+	want := normalizeXReg(indexReg)
+	count := 0
+	for i := 0; i+1 < len(l.functionInsns); i++ {
+		in := l.functionInsns[i]
+		if in.Address >= dispatchAddr {
+			break
+		}
+		if in.Mnemonic != "cmp" || len(in.Operands) != 2 ||
+			in.Operands[0].Type != native.OperandReg ||
+			in.Operands[1].Type != native.OperandImm {
+			continue
+		}
+		if normalizeXReg(in.Operands[0].Reg) != want {
+			continue
+		}
+		// Require a conditional branch immediately after the compare;
+		// a cmp used for an ordinary if is not a switch bound.
+		next := l.functionInsns[i+1]
+		if !isConditionalBranch(next) {
+			continue
+		}
+		n := int(in.Operands[1].Imm) + 1
+		if n > 1 && n <= 4096 {
+			count = n
+		}
+	}
+	return count
 }
 
 // liftSwitchCase lifts one target block of a jump-table switch as a
@@ -2317,7 +2502,12 @@ func (l *lifter) run(instructions []native.DetailedInstruction) []ir.Stmt {
 				} else {
 					l.x29Offset = off
 					l.x29Known = true
+					l.regs["x29"] = addSPOffset(l.regValue("sp"), off)
 				}
+				continue
+			}
+			if off, ok := x29SelfOffset(inst); ok {
+				l.adjustX29Offset(-off)
 				continue
 			}
 			if isSpAdjust(inst) {
@@ -2340,7 +2530,12 @@ func (l *lifter) run(instructions []native.DetailedInstruction) []ir.Stmt {
 				} else {
 					l.x29Offset = off
 					l.x29Known = true
+					l.regs["x29"] = addSPOffset(l.regValue("sp"), off)
 				}
+				continue
+			}
+			if off, ok := x29SelfOffset(inst); ok {
+				l.adjustX29Offset(off)
 				continue
 			}
 			if isSpAdjust(inst) {
@@ -2760,7 +2955,39 @@ func framePointerAddOffset(inst native.DetailedInstruction) (int32, bool) {
 	if inst.Operands[2].Type != native.OperandImm {
 		return 0, false
 	}
-	return int32(inst.Operands[2].Imm), true
+	off := int64(inst.Operands[2].Imm)
+	if inst.Operands[2].ShiftType == 1 { // AARCH64_SFT_LSL
+		off <<= uint(inst.Operands[2].ShiftValue)
+	}
+	return int32(off), true
+}
+
+// x29SelfOffset recognizes "add/sub x29, x29, #imm" - a later frame
+// pointer adjustment after the initial "add x29, sp, #frame".
+func x29SelfOffset(inst native.DetailedInstruction) (int32, bool) {
+	if len(inst.Operands) != 3 ||
+		inst.Operands[0].Type != native.OperandReg || inst.Operands[0].Reg != "x29" ||
+		inst.Operands[1].Type != native.OperandReg || inst.Operands[1].Reg != "x29" ||
+		inst.Operands[2].Type != native.OperandImm {
+		return 0, false
+	}
+	off := int64(inst.Operands[2].Imm)
+	if inst.Operands[2].ShiftType == 1 {
+		off <<= uint(inst.Operands[2].ShiftValue)
+	}
+	return int32(off), true
+}
+
+// adjustX29Offset follows a frame-pointer adjustment and keeps the
+// symbolic x29 value in sync for later non-stack uses.
+func (l *lifter) adjustX29Offset(delta int32) {
+	if !l.x29Known {
+		return
+	}
+	l.x29Offset += delta
+	if !l.outlinedStack {
+		l.regs["x29"] = addSPOffset(l.regValue("sp"), l.x29Offset)
+	}
 }
 
 // framePointerSubOffset recognizes "sub x29, sp, #imm" (frame pointer
@@ -2838,7 +3065,7 @@ func isFramePointerEstablish(inst native.DetailedInstruction) bool {
 // The non-stack path also accepts register-indexed addressing
 // ("[Rn, Rm]" / "[Rn, Rm, lsl #N]").
 func (l *lifter) liftStr(inst native.DetailedInstruction, width int) []ir.Stmt {
-	if len(inst.Operands) != 2 {
+	if len(inst.Operands) < 2 {
 		return nil
 	}
 	srcOp, dstOp := inst.Operands[0], inst.Operands[1]
@@ -2847,8 +3074,14 @@ func (l *lifter) liftStr(inst native.DetailedInstruction, width int) []ir.Stmt {
 	}
 	srcVal := l.regValue(srcOp.Reg)
 	ctype := fpCType(srcOp.Reg)
+	// Post-indexed [Rn],#imm accesses [Rn + 0] and updates Rn after
+	// the store; only the writeback uses the immediate.
+	mem := dstOp.Mem
+	if inst.PostIndex {
+		mem.Disp = 0
+	}
 
-	if disp, ok := l.stackSlotDisp(dstOp.Mem.Base, dstOp.Mem); ok {
+	if disp, ok := l.stackSlotDisp(mem.Base, mem); ok {
 		name, exists := l.stack[disp]
 		if !exists {
 			if lv, ok := localVarOf(srcVal); ok && l.isParam(lv.Name) {
@@ -2861,8 +3094,8 @@ func (l *lifter) liftStr(inst native.DetailedInstruction, width int) []ir.Stmt {
 			}
 			l.stack[disp] = name
 		}
-		if dstOp.Mem.Base == "x29" && l.opts.Debug != nil {
-			if dname, dtype, ok := l.opts.Debug.LocalAt(int64(dstOp.Mem.Disp)); ok {
+		if mem.Base == "x29" && l.opts.Debug != nil {
+			if dname, dtype, ok := l.opts.Debug.LocalAt(int64(mem.Disp)); ok {
 				name = dname
 				l.stack[disp] = name
 				l.stackTyped[disp] = true
@@ -2884,7 +3117,7 @@ func (l *lifter) liftStr(inst native.DetailedInstruction, width int) []ir.Stmt {
 		return []ir.Stmt{&ir.AssignStmt{Target: &ir.LocalVar{Name: name}, Value: srcVal}}
 	}
 
-	if dstOp.Mem.Base == "" {
+	if mem.Base == "" {
 		return nil
 	}
 	// The pointer itself IS part of this AssignStmt's own Target
@@ -2893,7 +3126,7 @@ func (l *lifter) liftStr(inst native.DetailedInstruction, width int) []ir.Stmt {
 	// text is guaranteed to appear in this unconditionally-returned
 	// statement. memBaseExpr (see its own doc comment) keeps a
 	// constant/zero base from rendering as a literal `.field_N`.
-	target := l.memoryAccessTarget(dstOp.Mem.Base, dstOp.Mem, width, true)
+	target := l.memoryAccessTarget(mem.Base, mem, width, true)
 	if target == nil {
 		return nil
 	}
@@ -2964,7 +3197,7 @@ func (l *lifter) liftStr(inst native.DetailedInstruction, width int) []ir.Stmt {
 // it. The non-stack path also accepts register-indexed addressing
 // ("[Rn, Rm]" / "[Rn, Rm, lsl #N]").
 func (l *lifter) liftLdr(inst native.DetailedInstruction, width int, cast ir.Type) []ir.Stmt {
-	if len(inst.Operands) != 2 {
+	if len(inst.Operands) < 2 {
 		return nil
 	}
 	dstOp, srcOp := inst.Operands[0], inst.Operands[1]
@@ -2978,10 +3211,14 @@ func (l *lifter) liftLdr(inst native.DetailedInstruction, width int, cast ir.Typ
 		return &ir.CastExpr{Type: cast, Expr: e}
 	}
 	ctype := fpCType(dstOp.Reg)
+	mem := srcOp.Mem
+	if inst.PostIndex {
+		mem.Disp = 0
+	}
 
-	if disp, ok := l.stackSlotDisp(srcOp.Mem.Base, srcOp.Mem); ok {
-		if srcOp.Mem.Base == "x29" && l.opts.Debug != nil {
-			if dname, dtype, ok := l.opts.Debug.LocalAt(int64(srcOp.Mem.Disp)); ok {
+	if disp, ok := l.stackSlotDisp(mem.Base, mem); ok {
+		if mem.Base == "x29" && l.opts.Debug != nil {
+			if dname, dtype, ok := l.opts.Debug.LocalAt(int64(mem.Disp)); ok {
 				l.stack[disp] = dname
 				l.stackTyped[disp] = true
 				if dtype != "" && l.opts.LocalTypes != nil {
@@ -3008,9 +3245,9 @@ func (l *lifter) liftLdr(inst native.DetailedInstruction, width int, cast ir.Typ
 		return l.clobberReg(dstOp.Reg)
 	}
 
-	if srcOp.Mem.Index == "" {
-		if base, ok := l.addrRegs[srcOp.Mem.Base]; ok && l.resolver != nil {
-			addr := base + uint64(srcOp.Mem.Disp)
+	if mem.Index == "" {
+		if base, ok := l.addrRegs[mem.Base]; ok && l.resolver != nil {
+			addr := base + uint64(mem.Disp)
 			if name, ok := l.resolver(addr); ok {
 				name = demangle(name)
 				// A real symbol name here is the object whose address
@@ -3029,8 +3266,8 @@ func (l *lifter) liftLdr(inst native.DetailedInstruction, width int, cast ir.Typ
 		}
 	}
 
-	if srcOp.Mem.Base != "" {
-		val := l.memoryAccessTarget(srcOp.Mem.Base, srcOp.Mem, width, false)
+	if mem.Base != "" {
+		val := l.memoryAccessTarget(mem.Base, mem, width, false)
 		if val != nil {
 			setAccessCType(val, ctype)
 			return l.setReg(dstOp.Reg, wrap(val))
@@ -3051,7 +3288,9 @@ func (l *lifter) applyWriteback(inst native.DetailedInstruction, mem native.MemO
 	}
 	disp := mem.Disp
 	if inst.PostIndex {
-		disp = 0
+		// Capstone normally carries a post-indexed offset in Mem.Disp;
+		// some forms also expose it as a trailing immediate operand.
+		// Prefer the explicit operand, otherwise keep Mem.Disp.
 		for i := len(inst.Operands) - 1; i >= 0; i-- {
 			if inst.Operands[i].Type == native.OperandImm {
 				disp = int32(inst.Operands[i].Imm)
@@ -3064,7 +3303,19 @@ func (l *lifter) applyWriteback(inst native.DetailedInstruction, mem native.MemO
 	}
 	base := l.memBaseExpr(mem.Base)
 	val := &ir.BinaryExpr{Op: "+", Left: base, Right: &ir.IntLit{Value: int64(disp)}}
-	return l.setReg(mem.Base, val)
+	stmts := l.setReg(mem.Base, val)
+	// The writeback is a real source-level update of the base register.
+	// Emitting the assignment explicitly keeps later post-indexed
+	// accesses (and the C spelling) consistent instead of leaving the
+	// register value only in the lifter's internal state.
+	stmts = append(stmts, &ir.AssignStmt{
+		Target: &ir.LocalVar{Name: l.regName(mem.Base)},
+		Value:  val,
+	})
+	if addr, ok := l.addrRegs[mem.Base]; ok {
+		l.addrRegs[mem.Base] = addr + uint64(disp)
+	}
+	return stmts
 }
 
 // liftLoad is liftLdr plus any pre/post-indexed base-register update.
@@ -3522,10 +3773,16 @@ func (l *lifter) liftCmn(inst native.DetailedInstruction) {
 		l.lastCmp = nil
 		return
 	}
-	l.lastCmp = &cmpOperands{
-		lhs: &ir.BinaryExpr{Op: "+", Left: lhs, Right: rhs},
-		rhs: &ir.IntLit{Value: 0},
+	// cmn compares "lhs + rhs" against zero. Modeling that as
+	// "lhs ==/</... -rhs" keeps the operand values visible and, for
+	// the unsigned b.hs/b.lo forms, preserves the carry semantics:
+	// (uint64_t)lhs >= (uint64_t)-rhs is exactly the carry test.
+	if c, ok := constantOf(rhs); ok {
+		rhs = &ir.IntLit{Value: int64(-int64(c))}
+	} else {
+		rhs = &ir.UnaryExpr{Op: "-", Expr: rhs}
 	}
+	l.lastCmp = &cmpOperands{lhs: lhs, rhs: rhs}
 }
 
 // liftFcmp lifts "fcmp/fcmpe Rn, Rm" into the same comparison

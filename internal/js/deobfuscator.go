@@ -11,7 +11,7 @@
 // Scope of v1:
 //
 //   - constant folding: !0 -> true, !1 -> false, ![] -> false, !![] -> true,
-//     arithmetic between numeric literals, void 0 -> undefined;
+//     !void 0 -> true, and arithmetic between numeric literals;
 //   - IIFE unwrapping: !function(){...}() -> { ... };
 //   - debugger statement removal.
 //

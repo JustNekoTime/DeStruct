@@ -1,6 +1,7 @@
 package arm64lift
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/destruct/destruct/internal/ir"
@@ -377,5 +378,33 @@ func TestLiftFunction_IndexExtend(t *testing.T) {
 	pt, ok := cast.Type.(*ir.PrimitiveType)
 	if !ok || pt.Name != "int" {
 		t.Fatalf("index cast = %#v, want int", cast.Type)
+	}
+}
+
+// TestPostIndexedStoreAccessOffset guards that "[Rn],#imm" stores at Rn,
+// not at Rn+imm; only the base register update consumes the immediate.
+func TestPostIndexedStoreAccessOffset(t *testing.T) {
+	insns := []native.DetailedInstruction{
+		{
+			Address:   0x0,
+			Size:      4,
+			Mnemonic:  "strb",
+			OpStr:     "w0, [x1], #1",
+			Writeback: true,
+			PostIndex: true,
+			Operands: []native.Operand{
+				{Type: native.OperandReg, Reg: "w0"},
+				{Type: native.OperandMem, Mem: native.MemOperand{Base: "x1", Disp: 1}},
+				{Type: native.OperandImm, Imm: 1},
+			},
+		},
+		ret(0x4),
+	}
+	out := renderCFunctionToString(LiftFunction(insns, nil, nil, nil))
+	if !strings.Contains(out, "*(uint8_t*)((uintptr_t)x1) =") {
+		t.Fatalf("post-index store used the writeback offset:\n%s", out)
+	}
+	if !strings.Contains(out, "x1 = x1 + 1;") {
+		t.Fatalf("post-index writeback missing:\n%s", out)
 	}
 }

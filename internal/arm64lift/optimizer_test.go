@@ -162,7 +162,7 @@ func TestReduceGotos_WhileLoop(t *testing.T) {
 	var b strings.Builder
 	RenderCFunctionWithOptions(&b, "sub_loop", got, CRenderOptions{})
 	out := b.String()
-	if !strings.Contains(out, "while (c != 0) {") {
+	if !strings.Contains(out, "while (c) {") {
 		t.Fatalf("expected a while loop, got:\n%s", out)
 	}
 	if strings.Contains(out, "goto ") || strings.Contains(out, "LABEL_") {
@@ -235,5 +235,34 @@ func TestReduceGotos_PreservesConditionSideEffects(t *testing.T) {
 	}
 	if strings.Contains(out, "goto ") || strings.Contains(out, "LABEL_") {
 		t.Fatalf("expected goto/label removed, got:\n%s", out)
+	}
+}
+
+// TestOptimizeForC_SimplifiesGotoInvertedCondition guards the second
+// condition-normalization pass: ReduceGotos wraps a condition in "!" when
+// it inverts an if, and that new negation must be normalized too.
+func TestOptimizeForC_SimplifiesGotoInvertedCondition(t *testing.T) {
+	cond := &ir.BinaryExpr{
+		Op: "&",
+		Left: &ir.BinaryExpr{
+			Op: "||",
+			Left: &ir.UnaryExpr{Op: "!", Expr: &ir.BinaryExpr{
+				Op: "!=", Left: &ir.LocalVar{Name: "a"}, Right: &ir.LocalVar{Name: "b"},
+			}},
+			Right: &ir.BinaryExpr{Op: "==", Left: &ir.LocalVar{Name: "a"}, Right: &ir.LocalVar{Name: "b"}},
+		},
+		Right: &ir.IntLit{Value: 1},
+	}
+	stmts := []ir.Stmt{
+		&ir.IfStmt{Cond: cond, Then: &ir.Block{Statements: []ir.Stmt{&ir.GotoStmt{Label: "END"}}}},
+		&ir.ExprStmt{Expr: &ir.StaticMethodCall{Method: "body"}},
+		&ir.LabelStmt{Name: "END"},
+	}
+	got := OptimizeForC(stmts, COptimizerOptions{ReduceGotos: true})
+	var b strings.Builder
+	RenderCFunctionWithOptions(&b, "sub_test", got, CRenderOptions{})
+	out := b.String()
+	if strings.Contains(out, "& 1") || strings.Contains(out, "!(a != b)") || strings.Contains(out, "while (!") && strings.Contains(out, "|") {
+		t.Fatalf("condition was not normalized after goto inversion:\n%s", out)
 	}
 }

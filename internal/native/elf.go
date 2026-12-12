@@ -28,6 +28,7 @@ const (
 	SHT_RELA     = 4
 	SHT_HASH     = 5
 	SHT_DYNAMIC  = 6
+	SHT_NOBITS   = 8
 	SHT_DYNSYM   = 11
 	SHT_GNU_HASH = 0x6ffffff6
 	STT_FUNC     = 2

@@ -24,10 +24,7 @@ type COptimizerOptions struct {
 // function. Shared expression nodes are memoized, so the DAG shape the
 // lifter produces is preserved instead of being expanded.
 func OptimizeForC(stmts []ir.Stmt, opts COptimizerOptions) []ir.Stmt {
-	if !opts.SimplifyVTableCalls && !opts.ReduceGotos {
-		return stmts
-	}
-	out := stmts
+	out := SimplifyConditions(stmts)
 	if opts.SimplifyVTableCalls {
 		o := &cOptimizer{
 			exprMemo: make(map[ir.Expr]ir.Expr),
@@ -44,6 +41,10 @@ func OptimizeForC(stmts []ir.Stmt, opts COptimizerOptions) []ir.Stmt {
 	}
 	if opts.ReduceGotos {
 		out = ReduceGotos(out)
+		// ReduceGotos introduces new negations (if-inversion) and loop
+		// conditions, so run the condition normalizer again on its
+		// output instead of only before the pass.
+		out = SimplifyConditions(out)
 	}
 	return out
 }

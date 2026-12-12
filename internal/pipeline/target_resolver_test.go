@@ -14,7 +14,7 @@ func TestWriteTargetResolver(t *testing.T) {
 		{addr: 0x2000, name: "sub_2000"},
 		{addr: 0x3000, name: "sub_3000"},
 	}
-	if err := writeTargetResolver(dir, candidates, 0, 0x100000); err != nil {
+	if err := writeTargetResolver(dir, candidates); err != nil {
 		t.Fatalf("writeTargetResolver: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "ds_targets.c"))
@@ -30,7 +30,6 @@ func TestWriteTargetResolver(t *testing.T) {
 		"{ 0x2000ULL, (void *)sub_2000 }",
 		"{ 0x3000ULL, (void *)sub_3000 }",
 		"DS_TARGET",
-		"DS_RESOLVE_IMAGE_SIZE",
 	} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("resolver missing %q:\n%s", want, src)

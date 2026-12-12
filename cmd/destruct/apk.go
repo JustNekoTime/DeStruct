@@ -31,6 +31,7 @@ Subcommands:
 build options:
   -o, --output <apk>   Output APK path (required)
   --arch <abi>         Keep only lib/<abi>/ (e.g. arm64-v8a, armeabi-v7a)
+                       The selected ABI must contain a native library
   -h, --help           Show this help
 
 sign options:
@@ -385,8 +386,8 @@ func sameFile(a, b string) (bool, error) {
 	return os.SameFile(ai, bi), nil
 }
 
-// filterAPKArch rewrites the APK at apkPath in place, keeping only
-// lib/<arch>/ entries. It returns the number of removed entries.
+// filterAPKArch rewrites the APK at apkPath in place, keeping entries outside
+// lib/ and entries for the selected ABI. It returns the number removed.
 //
 // The rewrite goes through a sibling temp file and os.Rename so a crash or
 // error cannot leave a half-written APK. Entry order, names, comments,
@@ -405,28 +406,21 @@ func filterAPKArch(apkPath, arch string) (int, error) {
 		return 0, fmt.Errorf("opening %s as APK/ZIP: %w", apkPath, err)
 	}
 
-	// Validate the requested ABI before rewriting anything: silently
-	// stripping every native library because of a typo would produce an
-	// APK that installs but crashes at the first JNI call.
-	availableSet := make(map[string]bool)
-	matched := false
+	// Require a native library for the requested ABI before removing other
+	// ABIs. The same check determines which alternatives to report.
+	availableABIs := make(map[string]bool)
 	for _, f := range r.File {
-		abi := apkEntryABI(f.Name)
-		if abi == "" {
-			continue
-		}
-		availableSet[abi] = true
-		if abi == arch {
-			matched = true
+		if abi := apkNativeLibraryABI(f); abi != "" {
+			availableABIs[abi] = true
 		}
 	}
-	if len(availableSet) == 0 {
+	if len(availableABIs) == 0 {
 		r.Close()
-		return 0, fmt.Errorf("%s has no lib/<abi>/ entries to filter", apkPath)
+		return 0, fmt.Errorf("%s has no native libraries under lib/<abi>/", apkPath)
 	}
-	if !matched {
-		available := make([]string, 0, len(availableSet))
-		for abi := range availableSet {
+	if !availableABIs[arch] {
+		available := make([]string, 0, len(availableABIs))
+		for abi := range availableABIs {
 			available = append(available, abi)
 		}
 		sort.Strings(available)
@@ -511,6 +505,20 @@ func apkEntryABI(name string) string {
 		rest = rest[:i]
 	}
 	return rest
+}
+
+// apkNativeLibraryABI returns the ABI of a non-empty shared library entry
+// at Android's lib/<abi>/lib<name>.so location.
+func apkNativeLibraryABI(f *zip.File) string {
+	abi := apkEntryABI(f.Name)
+	if abi == "" || f.UncompressedSize64 == 0 || !f.Mode().IsRegular() {
+		return ""
+	}
+	name, ok := strings.CutPrefix(f.Name, "lib/"+abi+"/")
+	if !ok || strings.Contains(name, "/") || !strings.HasPrefix(name, "lib") || !strings.HasSuffix(name, ".so") {
+		return ""
+	}
+	return abi
 }
 
 // copyZipEntry clones one archive entry into w, preserving its header.

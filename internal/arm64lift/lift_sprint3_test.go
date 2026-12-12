@@ -219,8 +219,12 @@ func TestLiftFunction_CmnNegBics(t *testing.T) {
 	if !ok || cmp.Op != "==" {
 		t.Fatalf("cmn condition = %#v, want == comparison", val)
 	}
-	if add, ok := cmp.Left.(*ir.BinaryExpr); !ok || add.Op != "+" {
-		t.Fatalf("cmn left = %#v, want a+b", cmp.Left)
+	if lv, ok := unwrapCasts(cmp.Left).(*ir.LocalVar); !ok || lv.Name != "a" {
+		t.Fatalf("cmn left = %#v, want a", cmp.Left)
+	}
+	neg, ok := unwrapCasts(cmp.Right).(*ir.UnaryExpr)
+	if !ok || neg.Op != "-" {
+		t.Fatalf("cmn right = %#v, want -b", cmp.Right)
 	}
 
 	insns = []native.DetailedInstruction{

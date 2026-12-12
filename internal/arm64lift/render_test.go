@@ -399,3 +399,38 @@ func TestPreambleUsesDSPrefix(t *testing.T) {
 		}
 	}
 }
+
+// TestRenderCFunction_DS_TARGETKeepsOriginalVA verifies that a jump-table
+// dispatch passes original virtual addresses to DS_TARGET even when the
+// same address is also a lifted function symbol elsewhere.
+func TestRenderCFunction_DS_TARGETKeepsOriginalVA(t *testing.T) {
+	stmts := []ir.Stmt{
+		&ir.AssignStmt{
+			Target: &ir.LocalVar{Name: "r"},
+			Value: &ir.StaticMethodCall{
+				Method: "DS_TARGET",
+				Args: []ir.Expr{&ir.BinaryExpr{
+					Op:    "+",
+					Left:  &ir.AddrLit{Value: 0x941ce0},
+					Right: &ir.IntLit{Value: 8},
+				}},
+			},
+		},
+	}
+	var buf bytes.Buffer
+	RenderCFunctionWithOptions(&buf, "sub_target", stmts, CRenderOptions{
+		FunctionPtr: func(addr uint64) (string, bool) {
+			if addr == 0x941ce0 {
+				return "sub_941ce0", true
+			}
+			return "", false
+		},
+	})
+	out := buf.String()
+	if !strings.Contains(out, "DS_TARGET(((uintptr_t)0x941ce0) + 8)") {
+		t.Fatalf("DS_TARGET did not keep the original VA:\n%s", out)
+	}
+	if strings.Contains(out, "&sub_941ce0") {
+		t.Fatalf("DS_TARGET received a linked function address:\n%s", out)
+	}
+}

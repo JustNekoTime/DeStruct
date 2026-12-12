@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"io"
 	"os"
@@ -151,7 +152,10 @@ func TestFilterAPKArch(t *testing.T) {
 	writeTestAPK(t, path, map[string]string{
 		"AndroidManifest.xml":             "manifest",
 		"classes.dex":                     "dex",
+		"lib/arm64-v8a/":                  "",
+		"lib/arm64-v8a/gdbserver":         "debugger",
 		"lib/arm64-v8a/libfoo.so":         "arm64",
+		"lib/armeabi-v7a/":                "",
 		"lib/armeabi-v7a/libfoo.so":       "armv7",
 		"lib/x86/libfoo.so":               "x86",
 		"lib/x86_64/libfoo.so":            "x86_64",
@@ -162,17 +166,17 @@ func TestFilterAPKArch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("filterAPKArch: %v", err)
 	}
-	if removed != 3 {
-		t.Fatalf("removed = %d, want 3", removed)
+	if removed != 4 {
+		t.Fatalf("removed = %d, want 4", removed)
 	}
 
 	entries, _ := readTestAPK(t, path)
-	for _, keep := range []string{"AndroidManifest.xml", "classes.dex", "lib/arm64-v8a/libfoo.so", "assets/lib/arm64-v8a/not-native"} {
+	for _, keep := range []string{"AndroidManifest.xml", "classes.dex", "lib/arm64-v8a/", "lib/arm64-v8a/gdbserver", "lib/arm64-v8a/libfoo.so", "assets/lib/arm64-v8a/not-native"} {
 		if _, ok := entries[keep]; !ok {
 			t.Errorf("expected %q to survive filtering", keep)
 		}
 	}
-	for _, drop := range []string{"lib/armeabi-v7a/libfoo.so", "lib/x86/libfoo.so", "lib/x86_64/libfoo.so"} {
+	for _, drop := range []string{"lib/armeabi-v7a/", "lib/armeabi-v7a/libfoo.so", "lib/x86/libfoo.so", "lib/x86_64/libfoo.so"} {
 		if _, ok := entries[drop]; ok {
 			t.Errorf("expected %q to be removed", drop)
 		}
@@ -182,32 +186,49 @@ func TestFilterAPKArch(t *testing.T) {
 	}
 }
 
-func TestFilterAPKArchUnknownABI(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "app.apk")
-	writeTestAPK(t, path, map[string]string{
-		"classes.dex":             "dex",
-		"lib/arm64-v8a/libfoo.so": "arm64",
-	})
+func TestFilterAPKArchRejectsABIWithoutLibraries(t *testing.T) {
+	tests := []struct {
+		name    string
+		entry   string
+		content string
+	}{
+		{"missing ABI", "", ""},
+		{"empty ABI directory", "lib/x86_64/", ""},
+		{"debugger only", "lib/x86_64/gdbserver", "debugger"},
+		{"empty library", "lib/x86_64/libempty.so", ""},
+		{"nested library", "lib/x86_64/extras/libfoo.so", "nested"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entries := map[string]string{
+				"classes.dex":             "dex",
+				"lib/arm64-v8a/libfoo.so": "arm64",
+			}
+			if tt.entry != "" {
+				entries[tt.entry] = tt.content
+			}
+			path := filepath.Join(t.TempDir(), "app.apk")
+			writeTestAPK(t, path, entries)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	before, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = filterAPKArch(path, "mips")
-	if err == nil {
-		t.Fatal("expected an error for a missing ABI")
-	}
-	if !strings.Contains(err.Error(), "arm64-v8a") {
-		t.Errorf("error should list available ABIs, got: %v", err)
-	}
-
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(before) != string(after) {
-		t.Error("APK was modified even though filtering failed")
+			removed, err := filterAPKArch(path, "x86_64")
+			if err == nil || !strings.Contains(err.Error(), "(available: arm64-v8a)") {
+				t.Errorf("filterAPKArch error = %v, want the available ABI listed", err)
+			}
+			if removed != 0 {
+				t.Errorf("removed %d entries on failure, want 0", removed)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Error("APK was modified even though the requested ABI had no libraries")
+			}
+		})
 	}
 }
 

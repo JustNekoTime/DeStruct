@@ -33,6 +33,39 @@ func TestDollarToDot(t *testing.T) {
 	}
 }
 
+func TestGenerateClassKeepsNestedHierarchyAndPackage(t *testing.T) {
+	out := t.TempDir()
+	g := NewGenerator(Options{OutputDir: out})
+	for _, class := range []*ir.Class{
+		{Package: "alpha", Name: "Outer$Inner$Leaf"},
+		{Package: "alpha", Name: "Outer$Inner"},
+		{Package: "beta", Name: "Outer$Other"},
+		{Package: "beta", Name: "Outer"},
+		{Package: "alpha", Name: "Outer"},
+	} {
+		if err := g.GenerateClass(class); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alpha, err := os.ReadFile(filepath.Join(out, "alpha", "Outer.java"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(alpha), "\tclass Inner {\n\n\t\tclass Leaf {") || strings.Contains(string(alpha), "class Other") {
+		t.Errorf("unexpected alpha.Outer source:\n%s", alpha)
+	}
+	beta, err := os.ReadFile(filepath.Join(out, "beta", "Outer.java"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(beta), "\tclass Other {") || strings.Contains(string(beta), "class Inner") {
+		t.Errorf("unexpected beta.Outer source:\n%s", beta)
+	}
+	if len(g.innerClasses) != 0 {
+		t.Errorf("buffer retained already written classes: %v", g.innerClasses)
+	}
+}
+
 // TestGenerateClass_NativeMethodHasNoBody exercises the actual
 // template end to end: a real bug had a native (and, the same bug, an
 // abstract) method rendered with a "{ // TODO }" body - illegal Java,

@@ -402,3 +402,302 @@ func entryScore(elf *native.ELFParser, d *native.Disassembler, addr uint64) int 
 	}
 	return score
 }
+
+// addJumpTableEntryCandidates exposes BTI J landing pads as lifted
+// function candidates. A BTI J (or equivalent outlined case body) is a
+// real branch target of a jump table but is not a function entry, so
+// .eh_frame and the normal boundary heuristics leave it inside a
+// neighbour's range or in a gap. The dispatcher's lifted switch can refer
+// to it, and the DS_TARGET resolver needs a concrete C symbol for every
+// table target; an overlapping 8..few-hundred-byte candidate gives both
+// without changing the sizes of the functions already recovered.
+func addJumpTableEntryCandidates(
+	ctx context.Context,
+	candidates []funcCandidate,
+	elf *native.ELFParser,
+	d *native.Disassembler,
+	resolver func(uint64) (string, bool),
+) ([]funcCandidate, func(uint64) (string, bool), int) {
+	if d == nil || len(candidates) == 0 {
+		return candidates, resolver, 0
+	}
+	known := make(map[uint64]bool, len(candidates))
+	for _, c := range candidates {
+		known[c.addr] = true
+	}
+	var added []funcCandidate
+	addedNames := make(map[uint64]string)
+	for _, sec := range elf.Sections {
+		if sec.Size < 4 || sec.Flags&native.SHF_EXECINSTR == 0 || strings.Contains(elf.SectionName(sec), ".plt") {
+			continue
+		}
+		if sec.Type != native.SHT_PROGBITS || sec.Offset > uint64(len(elf.Data)) || sec.Size > uint64(len(elf.Data))-sec.Offset {
+			continue
+		}
+		start, end := sec.Addr, sec.Addr+sec.Size
+		data := elf.Data[sec.Offset : sec.Offset+sec.Size]
+		for addr := start; addr+4 <= end; addr += 4 {
+			if ctx.Err() != nil {
+				break
+			}
+			off := addr - sec.Addr
+			if data[off] != 0x9f || data[off+1] != 0x24 || data[off+2] != 0x03 || data[off+3] != 0xd5 {
+				continue
+			}
+			if known[addr] {
+				continue
+			}
+			// End the fragment at its first ret. This keeps each case
+			// body self-contained even when the following bytes are an
+			// unrelated function prologue.
+			window := uint64(4096)
+			if end-addr < window {
+				window = end - addr
+			}
+			code := data[off : off+window]
+			insns, err := d.DisassembleDetailed(code, addr)
+			if err != nil || len(insns) == 0 {
+				continue
+			}
+			size := uint64(0)
+			for _, in := range insns {
+				size = in.Address + uint64(in.Size) - addr
+				if in.Mnemonic == "ret" {
+					break
+				}
+			}
+			if size < 4 || size > 4096 {
+				continue
+			}
+			name := fmt.Sprintf("sub_%x", addr)
+			added = append(added, funcCandidate{addr: addr, size: size, name: name})
+			addedNames[addr] = name
+			known[addr] = true
+		}
+	}
+	if len(added) == 0 {
+		return candidates, resolver, 0
+	}
+	out := append(candidates, added...)
+	sort.Slice(out, func(i, j int) bool { return out[i].addr < out[j].addr })
+	base := resolver
+	resolver = func(addr uint64) (string, bool) {
+		if name, ok := addedNames[addr]; ok {
+			return name, true
+		}
+		return base(addr)
+	}
+	return out, resolver, len(added)
+}
+
+// hasRealFunctionSymbol reports whether the resolver knows an actual
+// symbol name for addr, rather than the pipeline's ".section+offset"
+// annotation fallback (which succeeds for almost every address and must
+// not suppress candidate recovery).
+func hasRealFunctionSymbol(resolver func(uint64) (string, bool), addr uint64) bool {
+	if resolver == nil {
+		return false
+	}
+	name, ok := resolver(addr)
+	if !ok || name == "" {
+		return false
+	}
+	return !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "func_")
+}
+
+// addCrossFunctionBranchTargets exposes direct branch targets that fall
+// outside the branching function's own recovered range. Such a target is
+// a tail call or an outlined case body that the boundary heuristics did
+// not promote to a function, so the lifter used to leave it as a
+// "func_<addr>" placeholder and the final link filled it with a no-op
+// stub. Giving it its own overlapping candidate lifts the real code
+// instead, which is what a self-contained recompile needs.
+func addCrossFunctionBranchTargets(
+	ctx context.Context,
+	candidates []funcCandidate,
+	elf *native.ELFParser,
+	d *native.Disassembler,
+	resolver func(uint64) (string, bool),
+) ([]funcCandidate, func(uint64) (string, bool), int) {
+	if d == nil || len(candidates) == 0 {
+		return candidates, resolver, 0
+	}
+	known := make(map[uint64]bool, len(candidates))
+	for _, c := range candidates {
+		known[c.addr] = true
+	}
+	var added []funcCandidate
+	addedNames := make(map[uint64]string)
+	for _, c := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		code, ok := readFunctionCode(c, elf)
+		if !ok || len(code) == 0 {
+			continue
+		}
+		insns, err := d.DisassembleDetailed(code, c.addr)
+		if err != nil {
+			continue
+		}
+		for _, in := range insns {
+			if in.Mnemonic != "b" && in.Mnemonic != "bl" {
+				continue
+			}
+			target, ok := directBranchTarget(in)
+			if !ok || target == c.addr || target%4 != 0 || !inExecutableText(elf, target) {
+				continue
+			}
+			if target >= c.addr && target < c.addr+c.size {
+				continue
+			}
+			if known[target] {
+				continue
+			}
+			if hasRealFunctionSymbol(resolver, target) {
+				continue
+			}
+			size := branchFragmentSize(elf, d, target)
+			if size < 4 {
+				continue
+			}
+			name := fmt.Sprintf("sub_%x", target)
+			added = append(added, funcCandidate{addr: target, size: size, name: name})
+			addedNames[target] = name
+			known[target] = true
+		}
+	}
+	if len(added) == 0 {
+		return candidates, resolver, 0
+	}
+	out := append(candidates, added...)
+	sort.Slice(out, func(i, j int) bool { return out[i].addr < out[j].addr })
+	base := resolver
+	resolver = func(addr uint64) (string, bool) {
+		if name, ok := addedNames[addr]; ok {
+			return name, true
+		}
+		return base(addr)
+	}
+	return out, resolver, len(added)
+}
+
+// branchFragmentSize disassembles a short window at addr and returns the
+// byte length through the first ret, capped so a runaway fragment cannot
+// swallow an entire section.
+func branchFragmentSize(elf *native.ELFParser, d *native.Disassembler, addr uint64) uint64 {
+	const maxWindow = 4096
+	for _, sec := range elf.Sections {
+		if sec.Size == 0 || sec.Flags&native.SHF_EXECINSTR == 0 ||
+			addr < sec.Addr || addr-sec.Addr >= sec.Size {
+			continue
+		}
+		if sec.Type != native.SHT_PROGBITS || sec.Offset > uint64(len(elf.Data)) ||
+			sec.Size > uint64(len(elf.Data))-sec.Offset {
+			return 0
+		}
+		off := sec.Offset + (addr - sec.Addr)
+		window := sec.Addr + sec.Size - addr
+		if window > maxWindow {
+			window = maxWindow
+		}
+		insns, err := d.DisassembleDetailed(elf.Data[off:off+window], addr)
+		if err != nil || len(insns) == 0 {
+			return 0
+		}
+		size := uint64(0)
+		for _, in := range insns {
+			size = in.Address + uint64(in.Size) - addr
+			if in.Mnemonic == "ret" {
+				break
+			}
+		}
+		return size
+	}
+	return 0
+}
+
+// addInitArrayTargets promotes every function pointer stored in
+// .init_array/.fini_array/.preinit_array to a lifted candidate. These
+// tables are authoritative: each entry is a constructor/destructor entry
+// point even when it lacks a BTI landing pad, a prologue shape or an
+// .eh_frame FDE, so the recompiled main can execute the real static
+// initialization chain instead of an unresolved virtual address.
+func addInitArrayTargets(
+	ctx context.Context,
+	candidates []funcCandidate,
+	elf *native.ELFParser,
+	d *native.Disassembler,
+	resolver func(uint64) (string, bool),
+) ([]funcCandidate, func(uint64) (string, bool), int) {
+	if d == nil || len(candidates) == 0 {
+		return candidates, resolver, 0
+	}
+	known := make(map[uint64]bool, len(candidates))
+	for _, c := range candidates {
+		known[c.addr] = true
+	}
+	var added []funcCandidate
+	addedNames := make(map[uint64]string)
+	var ranges [][2]uint64
+	for _, sec := range elf.Sections {
+		if sec.Size < 8 || sec.Flags&native.SHF_ALLOC == 0 {
+			continue
+		}
+		name := elf.SectionName(sec)
+		if name != ".init_array" && name != ".fini_array" && name != ".preinit_array" {
+			continue
+		}
+		if sec.Offset > uint64(len(elf.Data)) || sec.Size > uint64(len(elf.Data))-sec.Offset {
+			continue
+		}
+		ranges = append(ranges, [2]uint64{sec.Addr, sec.Addr + sec.Size})
+	}
+	// The constructor table is usually zero in the file: its entries are
+	// filled in by R_AARCH64_RELATIVE relocations. The relocation addend
+	// is the authoritative function VA.
+	for _, rel := range elf.DynamicRelocations(ctx) {
+		if ctx.Err() != nil {
+			break
+		}
+		if uint32(rel.Info&0xffffffff) != 1027 {
+			continue
+		}
+		slot := rel.Offset
+		inTable := false
+		for _, r := range ranges {
+			if slot >= r[0] && slot+8 <= r[1] {
+				inTable = true
+				break
+			}
+		}
+		if !inTable {
+			continue
+		}
+		target := uint64(rel.Addend)
+		if target == 0 || target%4 != 0 || !inExecutableText(elf, target) || known[target] {
+			continue
+		}
+		size := branchFragmentSize(elf, d, target)
+		if size < 4 {
+			continue
+		}
+		candName := fmt.Sprintf("sub_%x", target)
+		added = append(added, funcCandidate{addr: target, size: size, name: candName})
+		addedNames[target] = candName
+		known[target] = true
+	}
+	if len(added) == 0 {
+		return candidates, resolver, 0
+	}
+	out := append(candidates, added...)
+	sort.Slice(out, func(i, j int) bool { return out[i].addr < out[j].addr })
+	base := resolver
+	resolver = func(addr uint64) (string, bool) {
+		if name, ok := addedNames[addr]; ok {
+			return name, true
+		}
+		return base(addr)
+	}
+	return out, resolver, len(added)
+}

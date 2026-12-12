@@ -105,6 +105,12 @@ func generateLinkStubsDir(dir, outPath string, addMain, noop bool) (*LinkStubRes
 		switch filepath.Base(path) {
 		case "verify_driver.c", "verify_stubs.c":
 			return nil
+		case "ds_entry.c":
+			// The verification driver supplies its own main; the real
+			// entry wrapper is only used by elf recompile.
+			if noop {
+				return nil
+			}
 		}
 		files = append(files, path)
 		return nil
@@ -206,7 +212,17 @@ func generateLinkStubs(files []string, outPath string, addMain, noop bool) (*Lin
 	b.WriteString("#include <stdarg.h>\n")
 	b.WriteString("#include <time.h>\n")
 	b.WriteString("#include <wchar.h>\n")
-	b.WriteString("#include <syslog.h>\n\n")
+	b.WriteString("#include <syslog.h>\n")
+	b.WriteString("#include <unistd.h>\n")
+	b.WriteString("#include <fcntl.h>\n")
+	b.WriteString("#include <dirent.h>\n")
+	b.WriteString("#include <pthread.h>\n")
+	b.WriteString("#include <signal.h>\n")
+	b.WriteString("#include <sys/mman.h>\n")
+	b.WriteString("#include <sys/stat.h>\n")
+	b.WriteString("#include <sys/socket.h>\n")
+	b.WriteString("#include <poll.h>\n")
+	b.WriteString("#include <dlfcn.h>\n\n")
 
 	if missingContains(missingFuncs, "ext___errno") {
 		b.WriteString("/* ext___errno() must return a writable pointer; generated code\n")
@@ -316,6 +332,110 @@ func libcStubBody(name string) (string, bool) {
 		return "    abort();\n    return 0;", true
 	case "ext___errno":
 		return "    return (uint64_t)(uintptr_t)&ds_errno_storage;", true
+	case "ext_mmap":
+		return "    return (uint64_t)(uintptr_t)mmap((void*)(uintptr_t)a0, (size_t)a1, (int)a2, (int)a3, (int)a4, (off_t)a5);", true
+	case "ext_munmap":
+		return "    return (uint64_t)munmap((void*)(uintptr_t)a0, (size_t)a1);", true
+	case "ext_mprotect":
+		return "    return (uint64_t)mprotect((void*)(uintptr_t)a0, (size_t)a1, (int)a2);", true
+	case "ext_malloc":
+		return "    return (uint64_t)(uintptr_t)malloc((size_t)a0);", true
+	case "ext_calloc":
+		return "    return (uint64_t)(uintptr_t)calloc((size_t)a0, (size_t)a1);", true
+	case "ext_realloc":
+		return "    return (uint64_t)(uintptr_t)realloc((void*)(uintptr_t)a0, (size_t)a1);", true
+	case "ext_free":
+		return "    free((void*)(uintptr_t)a0);\n    return 0;", true
+	case "ext_open":
+		return "    return (uint64_t)open((const char*)(uintptr_t)a0, (int)a1, (mode_t)a2);", true
+	case "ext___open_2":
+		return "    return (uint64_t)open((const char*)(uintptr_t)a0, (int)a1);", true
+	case "ext_close":
+		return "    return (uint64_t)close((int)a0);", true
+	case "ext_read":
+		return "    return (uint64_t)read((int)a0, (void*)(uintptr_t)a1, (size_t)a2);", true
+	case "ext_write":
+		return "    return (uint64_t)write((int)a0, (const void*)(uintptr_t)a1, (size_t)a2);", true
+	case "ext_pread64":
+		return "    return (uint64_t)pread((int)a0, (void*)(uintptr_t)a1, (size_t)a2, (off_t)a3);", true
+	case "ext___pread64_chk":
+		return "    return (uint64_t)pread((int)a0, (void*)(uintptr_t)a1, (size_t)a2, (off_t)a3);", true
+	case "ext_lseek":
+		return "    return (uint64_t)lseek((int)a0, (off_t)a1, (int)a2);", true
+	case "ext_opendir":
+		return "    return (uint64_t)(uintptr_t)opendir((const char*)(uintptr_t)a0);", true
+	case "ext_readdir":
+		return "    return (uint64_t)(uintptr_t)readdir((DIR*)(uintptr_t)a0);", true
+	case "ext_closedir":
+		return "    return (uint64_t)closedir((DIR*)(uintptr_t)a0);", true
+	case "ext_stat":
+		return "    return (uint64_t)stat((const char*)(uintptr_t)a0, (struct stat*)(uintptr_t)a1);", true
+	case "ext_lstat":
+		return "    return (uint64_t)lstat((const char*)(uintptr_t)a0, (struct stat*)(uintptr_t)a1);", true
+	case "ext_fstat":
+		return "    return (uint64_t)fstat((int)a0, (struct stat*)(uintptr_t)a1);", true
+	case "ext_ioctl":
+		return "    return (uint64_t)ioctl((int)a0, (unsigned long)a1, (void*)(uintptr_t)a2);", true
+	case "ext_poll":
+		return "    return (uint64_t)poll((struct pollfd*)(uintptr_t)a0, (nfds_t)a1, (int)a2);", true
+	case "ext_socket":
+		return "    return (uint64_t)socket((int)a0, (int)a1, (int)a2);", true
+	case "ext_socketpair":
+		return "    return (uint64_t)socketpair((int)a0, (int)a1, (int)a2, (int*)(uintptr_t)a3);", true
+	case "ext_pthread_create":
+		return "    return (uint64_t)pthread_create((pthread_t*)(uintptr_t)a0, (const pthread_attr_t*)(uintptr_t)a1, (void*(*)(void*))(uintptr_t)a2, (void*)(uintptr_t)a3);", true
+	case "ext_pthread_join":
+		return "    return (uint64_t)pthread_join((pthread_t)a0, (void**)(uintptr_t)a1);", true
+	case "ext_pthread_detach":
+		return "    return (uint64_t)pthread_detach((pthread_t)a0);", true
+	case "ext_pthread_mutex_lock":
+		return "    return (uint64_t)pthread_mutex_lock((pthread_mutex_t*)(uintptr_t)a0);", true
+	case "ext_pthread_mutex_trylock":
+		return "    return (uint64_t)pthread_mutex_trylock((pthread_mutex_t*)(uintptr_t)a0);", true
+	case "ext_pthread_mutex_unlock":
+		return "    return (uint64_t)pthread_mutex_unlock((pthread_mutex_t*)(uintptr_t)a0);", true
+	case "ext_pthread_mutex_destroy":
+		return "    return (uint64_t)pthread_mutex_destroy((pthread_mutex_t*)(uintptr_t)a0);", true
+	case "ext_pthread_cond_wait":
+		return "    return (uint64_t)pthread_cond_wait((pthread_cond_t*)(uintptr_t)a0, (pthread_mutex_t*)(uintptr_t)a1);", true
+	case "ext_pthread_cond_timedwait":
+		return "    return (uint64_t)pthread_cond_timedwait((pthread_cond_t*)(uintptr_t)a0, (pthread_mutex_t*)(uintptr_t)a1, (const struct timespec*)(uintptr_t)a2);", true
+	case "ext_pthread_cond_signal":
+		return "    return (uint64_t)pthread_cond_signal((pthread_cond_t*)(uintptr_t)a0);", true
+	case "ext_pthread_cond_broadcast":
+		return "    return (uint64_t)pthread_cond_broadcast((pthread_cond_t*)(uintptr_t)a0);", true
+	case "ext_pthread_cond_destroy":
+		return "    return (uint64_t)pthread_cond_destroy((pthread_cond_t*)(uintptr_t)a0);", true
+	case "ext_pthread_key_create":
+		return "    return (uint64_t)pthread_key_create((pthread_key_t*)(uintptr_t)a0, (void(*)(void*))(uintptr_t)a1);", true
+	case "ext_pthread_getspecific":
+		return "    return (uint64_t)(uintptr_t)pthread_getspecific((pthread_key_t)a0);", true
+	case "ext_pthread_setspecific":
+		return "    return (uint64_t)pthread_setspecific((pthread_key_t)a0, (const void*)(uintptr_t)a1);", true
+	case "ext_pthread_once":
+		return "    return (uint64_t)pthread_once((pthread_once_t*)(uintptr_t)a0, (void(*)(void))(uintptr_t)a1);", true
+	case "ext_pthread_rwlock_rdlock":
+		return "    return (uint64_t)pthread_rwlock_rdlock((pthread_rwlock_t*)(uintptr_t)a0);", true
+	case "ext_pthread_rwlock_wrlock":
+		return "    return (uint64_t)pthread_rwlock_wrlock((pthread_rwlock_t*)(uintptr_t)a0);", true
+	case "ext_pthread_rwlock_unlock":
+		return "    return (uint64_t)pthread_rwlock_unlock((pthread_rwlock_t*)(uintptr_t)a0);", true
+	case "ext_dlopen":
+		return "    return (uint64_t)(uintptr_t)dlopen((const char*)(uintptr_t)a0, (int)a1);", true
+	case "ext_dlsym":
+		return "    return (uint64_t)(uintptr_t)dlsym((void*)(uintptr_t)a0, (const char*)(uintptr_t)a1);", true
+	case "ext_dlclose":
+		return "    return (uint64_t)dlclose((void*)(uintptr_t)a0);", true
+	case "ext_signal":
+		return "    return (uint64_t)(uintptr_t)signal((int)a0, (void(*)(int))(uintptr_t)a1);", true
+	case "ext_usleep":
+		return "    return (uint64_t)usleep((useconds_t)a0);", true
+	case "ext_sysconf":
+		return "    return (uint64_t)sysconf((int)a0);", true
+	case "ext_getenv":
+		return "    return (uint64_t)(uintptr_t)getenv((const char*)(uintptr_t)a0);", true
+	case "ext_syslog":
+		return "    return 0; // variadic syslog: link-only stub", true
 	}
 	return "", false
 }

@@ -1,6 +1,7 @@
 package java
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,19 +22,20 @@ type Options struct {
 
 type Generator struct {
 	opts Options
-	// innerClasses buffers inner classes keyed by their outer class name.
-	// When GenerateClass encounters a class whose name contains '$' (e.g.
-	// "ModuleScreens$ESPSettings"), it stores the class here instead of
-	// writing a separate file. When the outer class ("ModuleScreens") is
-	// processed, all its buffered inner classes are rendered inside it.
-	innerClasses map[string][]*ir.Class
+	// innerClasses buffers member classes by their enclosing class.
+	innerClasses map[classKey][]*ir.Class
+}
+
+type classKey struct {
+	pkg  string
+	name string
 }
 
 func NewGenerator(opts Options) *Generator {
 	if opts.OutputDir == "" {
 		opts.OutputDir = "output"
 	}
-	return &Generator{opts: opts, innerClasses: make(map[string][]*ir.Class)}
+	return &Generator{opts: opts, innerClasses: make(map[classKey][]*ir.Class)}
 }
 
 func (g *Generator) Generate(prog *ir.Program) error {
@@ -50,38 +52,57 @@ func (g *Generator) Generate(prog *ir.Program) error {
 	return nil
 }
 
-// GenerateClass writes a single class's .java file. It does the same work
-// Generate does per iteration, exposed directly so callers that decompile
-// one class at a time (e.g. a streaming .jar pipeline that never holds more
-// than one class's IR in memory at once) can write each .java file as soon
-// as that class is ready, instead of accumulating a full *ir.Program first.
-//
-// Inner classes (those whose name contains '$') are buffered and merged
-// into their outer class's .java file when the outer class is generated.
-// Anonymous/local classes (e.g. Outer$1, Outer$1Name) are kept as
-// separate files since they can't be meaningfully nested.
+// GenerateClass writes a class and its buffered members. Named member classes
+// are buffered until their enclosing class is generated. Anonymous and local
+// classes (e.g. Outer$1 and Outer$1Local) are written as separate files.
 func (g *Generator) GenerateClass(class *ir.Class) error {
-	if err := os.MkdirAll(g.opts.OutputDir, 0o755); err != nil {
-		return fmt.Errorf("creating output dir: %w", err)
-	}
-
-	// Check if this is an inner class (name contains '$')
-	if idx := strings.Index(class.Name, "$"); idx >= 0 {
-		outerName := class.Name[:idx]
-		suffix := class.Name[idx+1:]
-
-		// Anonymous/local classes (e.g. Outer$1, Outer$1Name) stay separate
-		if len(suffix) > 0 && suffix[0] >= '0' && suffix[0] <= '9' {
-			return g.generateClass(class)
+	if idx := strings.LastIndexByte(class.Name, '$'); idx > 0 && idx+1 < len(class.Name) {
+		first := class.Name[idx+1]
+		if first < '0' || first > '9' {
+			parent := classKey{class.Package, class.Name[:idx]}
+			g.innerClasses[parent] = append(g.innerClasses[parent], class)
+			return nil
 		}
-
-		// Named inner class: buffer it for the outer class
-		g.innerClasses[outerName] = append(g.innerClasses[outerName], class)
-		return nil
 	}
-
-	// Top-level class: generate it with any buffered inner classes
 	return g.generateClass(class)
+}
+
+// FlushNestedClasses writes members whose enclosing class was unavailable as
+// separate files using their binary names.
+func (g *Generator) FlushNestedClasses(ctx context.Context) error {
+	parents := make([]classKey, 0, len(g.innerClasses))
+	for parent := range g.innerClasses {
+		parents = append(parents, parent)
+	}
+	sort.Slice(parents, func(i, j int) bool {
+		if parents[i].pkg != parents[j].pkg {
+			return parents[i].pkg < parents[j].pkg
+		}
+		return parents[i].name < parents[j].name
+	})
+
+	// A parent name sorts before its descendants, which may be rendered
+	// along with it and removed from the buffer.
+	for _, parent := range parents {
+		for _, class := range g.innerClasses[parent] {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := g.generateClass(class); err != nil {
+				return fmt.Errorf("generating class %s: %w", class.Name, err)
+			}
+			g.innerClasses[parent] = g.innerClasses[parent][1:]
+		}
+		delete(g.innerClasses, parent)
+	}
+	return ctx.Err()
+}
+
+func (g *Generator) discardWrittenMembers(parent classKey) {
+	for _, member := range g.innerClasses[parent] {
+		g.discardWrittenMembers(classKey{member.Package, member.Name})
+	}
+	delete(g.innerClasses, parent)
 }
 
 func (g *Generator) generateClass(class *ir.Class) error {
@@ -193,7 +214,7 @@ func (g *Generator) generateClass(class *ir.Class) error {
 			return s != ""
 		},
 		"renderNestedClass": func(c *ir.Class) string {
-			return renderNestedClass(c, g)
+			return renderNestedClass(c, g, 1)
 		},
 	}).Parse(javaTemplate)
 	if err != nil {
@@ -205,10 +226,11 @@ func (g *Generator) generateClass(class *ir.Class) error {
 		Imports       []string
 		NestedClasses []*ir.Class
 	}
+	key := classKey{class.Package, class.Name}
 	data := &classData{
 		Class:         class,
 		Imports:       imports,
-		NestedClasses: g.innerClasses[class.Name],
+		NestedClasses: g.innerClasses[key],
 	}
 
 	f, err := atomicfile.Create(filename, 0o644)
@@ -220,7 +242,11 @@ func (g *Generator) generateClass(class *ir.Class) error {
 	if err := tmpl.Execute(f, data); err != nil {
 		return err
 	}
-	return f.Commit()
+	if err := f.Commit(); err != nil {
+		return err
+	}
+	g.discardWrittenMembers(key)
+	return nil
 }
 
 func accessStr(f ir.AccessFlags) string {
@@ -830,37 +856,38 @@ func collectImports(class *ir.Class) []string {
 // inside its outer class. The output is indented one level deeper.
 // The class name is stripped of the outer class prefix (e.g.
 // "ModuleScreens$ESPSettings" becomes "ESPSettings").
-func renderNestedClass(class *ir.Class, g *Generator) string {
+func renderNestedClass(class *ir.Class, g *Generator, depth int) string {
 	var b strings.Builder
 
-	indent := "\t"
+	indent := strings.Repeat("\t", depth)
 
 	// Extract simple name (strip outer class prefix)
 	simpleName := class.Name
-	if idx := strings.Index(simpleName, "$"); idx >= 0 {
+	if idx := strings.LastIndexByte(simpleName, '$'); idx >= 0 {
 		simpleName = simpleName[idx+1:]
 	}
 
 	// Access modifiers
+	b.WriteString(indent)
 	if class.Access.IsPublic() {
-		b.WriteString(indent + "public ")
+		b.WriteString("public ")
 	}
 	if class.Access.IsPrivate() {
-		b.WriteString(indent + "private ")
+		b.WriteString("private ")
 	}
 	if class.Access.IsProtected() {
-		b.WriteString(indent + "protected ")
+		b.WriteString("protected ")
 	}
 	if class.Access.IsStatic() {
-		b.WriteString(indent + "static ")
+		b.WriteString("static ")
 	}
 	if class.Access.IsAbstract() {
-		b.WriteString(indent + "abstract ")
+		b.WriteString("abstract ")
 	}
 	// Enums are implicitly final, don't emit "final" for them
 	isEnum := class.Access.IsEnum()
 	if class.Access.IsFinal() && !isEnum {
-		b.WriteString(indent + "final ")
+		b.WriteString("final ")
 	}
 
 	// Class kind
@@ -969,7 +996,7 @@ func renderNestedClass(class *ir.Class, g *Generator) string {
 			if method.Body != nil {
 				// Render constructor body (skip super/this calls handled by template)
 				for _, stmt := range method.Body.Statements {
-					b.WriteString(renderStmt(stmt, 3) + "\n")
+					b.WriteString(renderStmt(stmt, depth+2) + "\n")
 				}
 			}
 			b.WriteString(indent + "\t}\n")
@@ -979,7 +1006,7 @@ func renderNestedClass(class *ir.Class, g *Generator) string {
 			if method.Body != nil {
 				for _, stmt := range method.Body.Statements {
 					if !isReturnVoid(stmt) {
-						b.WriteString(renderStmt(stmt, 3) + "\n")
+						b.WriteString(renderStmt(stmt, depth+2) + "\n")
 					}
 				}
 			}
@@ -995,7 +1022,7 @@ func renderNestedClass(class *ir.Class, g *Generator) string {
 			if method.Body != nil {
 				for _, stmt := range method.Body.Statements {
 					if !isReturnVoid(stmt) {
-						b.WriteString(renderStmt(stmt, 3) + "\n")
+						b.WriteString(renderStmt(stmt, depth+2) + "\n")
 					}
 				}
 			}
@@ -1004,9 +1031,9 @@ func renderNestedClass(class *ir.Class, g *Generator) string {
 	}
 
 	// Render nested inner classes of this inner class (recursive)
-	for _, nested := range g.innerClasses[class.Name] {
+	for _, nested := range g.innerClasses[classKey{class.Package, class.Name}] {
 		b.WriteString("\n")
-		b.WriteString(renderNestedClass(nested, g))
+		b.WriteString(renderNestedClass(nested, g, depth+1))
 		b.WriteString("\n")
 	}
 

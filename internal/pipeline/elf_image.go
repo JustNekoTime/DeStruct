@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/destruct/destruct/internal/arm64lift"
+	"github.com/destruct/destruct/internal/atomicfile"
 	"github.com/destruct/destruct/internal/native"
 )
 
@@ -51,14 +53,10 @@ __attribute__((constructor)) static void ds_outlined_stack_init(void)
 }
 
 // writeTargetResolver emits ds_targets.c: the address-to-C resolver used
-// by indirect jump-table dispatches. Without it a dispatcher would call
-// raw image bytes and any saved outlined register/stack context would
-// never be consumed.
-func writeTargetResolver(
-	dir string,
-	candidates []funcCandidate,
-	imageBase, imageSize uint64,
-) error {
+// by indirect jump-table dispatches. DS_TARGET receives original virtual
+// addresses (the renderer keeps code bases numeric inside the call), so
+// it only needs the candidate table - no copy of the original code.
+func writeTargetResolver(dir string, candidates []funcCandidate) error {
 	type target struct {
 		addr uint64
 		name string
@@ -88,28 +86,9 @@ func writeTargetResolver(
 		fmt.Fprintf(&b, "    { 0x%xULL, (void *)%s },\n", t.addr, t.name)
 	}
 	b.WriteString("};\n\n")
-	if imageSize > 0 {
-		b.WriteString("extern unsigned char ds_image[];\n")
-		fmt.Fprintf(&b, "#define DS_RESOLVE_IMAGE_BASE ((uintptr_t)0x%x)\n", imageBase)
-		fmt.Fprintf(&b, "#define DS_RESOLVE_IMAGE_SIZE ((uintptr_t)0x%x)\n\n", imageSize)
-	}
-	b.WriteString(`static uintptr_t ds_target_va(uintptr_t addr)
-{
-`)
-	if imageSize > 0 {
-		b.WriteString(`    uintptr_t start = (uintptr_t)ds_image;
-    if (addr >= start && addr < start + DS_RESOLVE_IMAGE_SIZE) {
-        return DS_RESOLVE_IMAGE_BASE + (addr - start);
-    }
-`)
-	}
-	b.WriteString(`    return addr;
-}
-
-uint64_t DS_TARGET(uintptr_t addr)
+	b.WriteString(`uint64_t DS_TARGET(uintptr_t addr)
 {
     unsigned lo = 0, hi = sizeof(ds_targets) / sizeof(ds_targets[0]);
-    addr = ds_target_va(addr);
     while (lo < hi) {
         unsigned mid = lo + (hi - lo) / 2;
         if (ds_targets[mid].addr < addr) {
@@ -130,34 +109,206 @@ uint64_t DS_TARGET(uintptr_t addr)
 	return os.WriteFile(filepath.Join(dir, "ds_targets.c"), []byte(b.String()), 0o644)
 }
 
+// dataChunk is one generated C object holding bytes from an allocated,
+// non-executable ELF section. Large sections are split so one C
+// translation unit stays compiler-friendly; each chunk keeps its original
+// virtual address so a data reference can be rendered as
+// ds_section + offset.
+type dataChunk struct {
+	sym      string
+	base     uint64
+	size     uint64
+	writable bool
+	zero     bool
+	data     []byte
+}
+
+// dataLayout is the address map used both by the C renderer (DataAddr)
+// and by the relocation replay constructor.
+type dataLayout struct {
+	chunks []dataChunk
+}
+
+const dataChunkSize = 1 << 20
+
+func buildDataLayout(elf *native.ELFParser) *dataLayout {
+	layout := &dataLayout{}
+	seen := make(map[string]int)
+	for _, sec := range elf.Sections {
+		if sec.Size == 0 || sec.Addr == 0 || sec.Flags&native.SHF_ALLOC == 0 || sec.Flags&native.SHF_EXECINSTR != 0 {
+			continue
+		}
+		name := sanitizeSectionName(elf.SectionName(sec))
+		if name == "" {
+			name = fmt.Sprintf("sec_%x", sec.Addr)
+		}
+		base := sec.Addr
+		for off := uint64(0); off < sec.Size; off += dataChunkSize {
+			size := sec.Size - off
+			if size > dataChunkSize {
+				size = dataChunkSize
+			}
+			n := seen[name]
+			seen[name]++
+			sym := "ds_" + name
+			if n > 0 {
+				sym = fmt.Sprintf("ds_%s_%d", name, n)
+			}
+			chunk := dataChunk{
+				sym:      sym,
+				base:     base + off,
+				size:     size,
+				writable: sec.Flags&native.SHF_WRITE != 0,
+				zero:     sec.Type == native.SHT_NOBITS,
+			}
+			if !chunk.zero {
+				chunk.data = make([]byte, size)
+				start := sec.Offset + off
+				if start < uint64(len(elf.Data)) {
+					n2 := uint64(len(elf.Data)) - start
+					if n2 > size {
+						n2 = size
+					}
+					copy(chunk.data, elf.Data[start:start+n2])
+				}
+			}
+			layout.chunks = append(layout.chunks, chunk)
+		}
+	}
+	return layout
+}
+
+func sanitizeSectionName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
+// lookup returns the C expression addressing an original data VA.
+func (l *dataLayout) lookup(addr uint64) (string, bool) {
+	if l == nil {
+		return "", false
+	}
+	for i := range l.chunks {
+		c := &l.chunks[i]
+		if addr >= c.base && addr-c.base < c.size {
+			return fmt.Sprintf("((uintptr_t)(%s + 0x%x))", c.sym, addr-c.base), true
+		}
+	}
+	return "", false
+}
+
+func (l *dataLayout) chunkFor(addr uint64) (*dataChunk, uint64, bool) {
+	if l == nil {
+		return nil, 0, false
+	}
+	for i := range l.chunks {
+		c := &l.chunks[i]
+		if addr >= c.base && addr-c.base < c.size {
+			return c, addr - c.base, true
+		}
+	}
+	return nil, 0, false
+}
+
+// decls returns the extern declarations shared by every translation unit.
+func (l *dataLayout) decls() []string {
+	if l == nil {
+		return nil
+	}
+	out := make([]string, 0, len(l.chunks))
+	for i := range l.chunks {
+		c := &l.chunks[i]
+		qual := ""
+		if !c.writable {
+			qual = "const "
+		}
+		out = append(out, fmt.Sprintf("extern %sunsigned char %s[];", qual, c.sym))
+	}
+	return out
+}
+
+// writeDataSections emits one .c file per chunk and removes the legacy
+// single image.bin/image.c pair if a previous decompile left it behind.
+func writeDataSections(dir string, layout *dataLayout) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for _, stale := range []string{"image.bin", "image.c"} {
+		_ = os.Remove(filepath.Join(dir, stale))
+	}
+	if old, err := filepath.Glob(filepath.Join(dir, "ds_data_*.c")); err == nil {
+		for _, path := range old {
+			_ = os.Remove(path)
+		}
+	}
+	if layout == nil {
+		return nil
+	}
+	for i := range layout.chunks {
+		c := &layout.chunks[i]
+		var b strings.Builder
+		fmt.Fprintf(&b, "/* Auto-generated by DeStruct: reconstructed data object.\n * Original VA range 0x%x..0x%x (%d bytes). */\n", c.base, c.base+c.size, c.size)
+		qual := ""
+		if !c.writable {
+			qual = "const "
+		}
+		if c.zero {
+			fmt.Fprintf(&b, "unsigned char %s[%d] __attribute__((aligned(16)));\n", c.sym, c.size)
+		} else {
+			fmt.Fprintf(&b, "%sunsigned char %s[%d] __attribute__((aligned(16))) = {\n", qual, c.sym, c.size)
+			for off := 0; off < len(c.data); off += 16 {
+				end := off + 16
+				if end > len(c.data) {
+					end = len(c.data)
+				}
+				b.WriteString("    ")
+				for j := off; j < end; j++ {
+					fmt.Fprintf(&b, "0x%02x,", c.data[j])
+					if j+1 < end {
+						b.WriteByte(' ')
+					}
+				}
+				b.WriteByte('\n')
+			}
+			b.WriteString("};\n")
+		}
+		path := filepath.Join(dir, fmt.Sprintf("ds_data_%03d.c", i))
+		if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // writeImageRelocations emits image_relocs.c: a constructor that applies
-// .rela.dyn R_AARCH64_RELATIVE entries to the reconstructed image using
-// host pointers. Data targets are rebased into ds_image; targets that are
-// decompiled function entries become &sub_<addr> so vtables, init_array and
-// function-pointer tables call the lifted C functions.
+// .rela.dyn R_AARCH64_RELATIVE / GLOB_DAT / ABS64 entries to the
+// reconstructed data objects. Data targets address the generated section
+// arrays; function targets address lifted C functions or import stubs.
 func writeImageRelocations(
 	ctx context.Context,
 	elf *native.ELFParser,
 	dir string,
-	base, size uint64,
+	layout *dataLayout,
 	candidates []funcCandidate,
 ) (int, error) {
-	if size == 0 {
-		return 0, nil
-	}
 	funcByAddr := make(map[uint64]string, len(candidates))
 	for _, c := range candidates {
 		if isCIdent(c.name) {
 			funcByAddr[c.addr] = c.name
 		}
 	}
-	imageEnd := base + size
-	if imageEnd < base {
-		return 0, nil
-	}
 
 	type patch struct {
-		slot uint64
+		sym  string
+		off  uint64
 		rhs  string
 		cond string
 	}
@@ -166,8 +317,8 @@ func writeImageRelocations(
 	usedExt := make(map[string]bool)
 	dynsyms := elf.DynamicSymbols(ctx)
 	for _, rel := range elf.DynamicRelocations(ctx) {
-		slot := rel.Offset
-		if slot < base || slot+8 > imageEnd {
+		chunk, off, ok := layout.chunkFor(rel.Offset)
+		if !ok || !chunk.writable {
 			continue
 		}
 		relType := uint32(rel.Info & 0xffffffff)
@@ -179,8 +330,8 @@ func writeImageRelocations(
 				rhs = "(uint64_t)(uintptr_t)&" + name
 				cond = "&" + name
 				usedFuncs[name] = true
-			} else if target >= base && target < imageEnd {
-				rhs = fmt.Sprintf("(uint64_t)(uintptr_t)(ds_image + 0x%x)", target-base)
+			} else if expr, ok := layout.lookup(target); ok {
+				rhs = "(uint64_t)" + expr
 			} else {
 				rhs = fmt.Sprintf("(uint64_t)0x%x", target)
 			}
@@ -202,29 +353,42 @@ func writeImageRelocations(
 		default:
 			continue
 		}
-		patches = append(patches, patch{slot: slot - base, rhs: rhs, cond: cond})
+		patches = append(patches, patch{sym: chunk.sym, off: off, rhs: rhs, cond: cond})
 	}
 	if len(patches) == 0 {
 		return 0, nil
 	}
-	sort.Slice(patches, func(i, j int) bool { return patches[i].slot < patches[j].slot })
+	sort.Slice(patches, func(i, j int) bool {
+		if patches[i].sym != patches[j].sym {
+			return patches[i].sym < patches[j].sym
+		}
+		return patches[i].off < patches[j].off
+	})
 
 	var b strings.Builder
 	b.WriteString("/* Auto-generated by DeStruct: apply the original ELF's\n")
-	b.WriteString(" * R_AARCH64_RELATIVE relocations to the ds_image blob. */\n")
-	b.WriteString("#include <stdint.h>\n\nextern unsigned char ds_image[];\n")
+	b.WriteString(" * R_AARCH64_RELATIVE/GLOB_DAT relocations to the generated\n")
+	b.WriteString(" * data objects. */\n")
+	b.WriteString("#include <stdint.h>\n\n")
+	for i := range layout.chunks {
+		qual := ""
+		if !layout.chunks[i].writable {
+			qual = "const "
+		}
+		fmt.Fprintf(&b, "extern %sunsigned char %s[];\n", qual, layout.chunks[i].sym)
+	}
 	for name := range usedFuncs {
 		fmt.Fprintf(&b, "extern uint64_t %s() __attribute__((weak));\n", name)
 	}
 	for name := range usedExt {
 		fmt.Fprintf(&b, "extern uint64_t %s();\n", name)
 	}
-	b.WriteString("\nstatic void __attribute__((constructor)) ds_apply_image_relocs(void)\n{\n")
+	b.WriteString("\nstatic void __attribute__((constructor)) ds_apply_relocs(void)\n{\n")
 	for _, p := range patches {
 		if p.cond != "" {
-			fmt.Fprintf(&b, "    if (%s) *(uint64_t*)(ds_image + 0x%x) = %s;\n", p.cond, p.slot, p.rhs)
+			fmt.Fprintf(&b, "    if (%s) *(uint64_t*)(%s + 0x%x) = %s;\n", p.cond, p.sym, p.off, p.rhs)
 		} else {
-			fmt.Fprintf(&b, "    *(uint64_t*)(ds_image + 0x%x) = %s;\n", p.slot, p.rhs)
+			fmt.Fprintf(&b, "    *(uint64_t*)(%s + 0x%x) = %s;\n", p.sym, p.off, p.rhs)
 		}
 	}
 	b.WriteString("}\n")
@@ -247,46 +411,84 @@ func isCIdent(s string) bool {
 	return true
 }
 
-// writeELFImage writes image.bin (the original ELF's allocated section
-// contents, gaps zero-filled) and image.c (an .incbin wrapper defining
-// ds_image) into dir. Generated C references absolute addresses through
-// DS_ADDR so data reads/writes land in this reconstructed image instead
-// of an unmapped host address.
-func writeELFImage(elf *native.ELFParser, dir string) (base, size uint64, err error) {
-	base, img, err := elf.LoadImage()
-	if err != nil || len(img) == 0 {
-		return 0, 0, err
+func dataLayoutSize(l *dataLayout) uint64 {
+	if l == nil {
+		return 0
 	}
-	size = uint64(len(img))
+	var n uint64
+	for i := range l.chunks {
+		n += l.chunks[i].size
+	}
+	return n
+}
 
+// writeSplitPrelude writes the shared ds_prelude.h included by every
+// split function file: the fixed runtime helpers plus extern
+// declarations for the generated data objects.
+func writeSplitPrelude(dir, sourceName string, layout *dataLayout) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return 0, 0, err
+		return err
 	}
-	binPath := filepath.Join(dir, "image.bin")
-	if err := os.WriteFile(binPath, img, 0o644); err != nil {
-		return 0, 0, err
+	var b strings.Builder
+	b.WriteString("#ifndef DS_PRELUDE_H\n#define DS_PRELUDE_H\n\n")
+	arm64lift.WriteCFilePreamble(&b, sourceName)
+	for _, decl := range layout.decls() {
+		b.WriteString(decl)
+		b.WriteByte('\n')
 	}
+	b.WriteString("\n#endif /* DS_PRELUDE_H */\n")
+	return os.WriteFile(filepath.Join(dir, "ds_prelude.h"), []byte(b.String()), 0o644)
+}
 
-	abs, err := filepath.Abs(binPath)
+// symbolAt returns the generated C symbol and offset for an address.
+func (l *dataLayout) symbolAt(addr uint64) (string, uint64, bool) {
+	chunk, off, ok := l.chunkFor(addr)
+	if !ok {
+		return "", 0, false
+	}
+	return chunk.sym, off, true
+}
+
+// buildManifest is the small JSON sidecar `elf recompile` reads to build
+// a real entry point instead of the no-op dummy main.
+type buildManifest struct {
+	Entry           uint64 `json:"entry"`
+	EntryName       string `json:"entry_name,omitempty"`
+	InitArray       uint64 `json:"init_array,omitempty"`
+	InitArraySize   uint64 `json:"init_array_size,omitempty"`
+	InitArraySymbol string `json:"init_array_symbol,omitempty"`
+}
+
+func writeBuildManifest(dir string, elf *native.ELFParser, candidates []funcCandidate, layout *dataLayout) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	m := buildManifest{Entry: elf.Header.Entry}
+	for _, c := range candidates {
+		if c.addr == elf.Header.Entry {
+			m.EntryName = arm64lift.FunctionCName(c.name)
+			break
+		}
+	}
+	for _, sec := range elf.Sections {
+		if sec.Size < 8 || sec.Flags&native.SHF_ALLOC == 0 {
+			continue
+		}
+		if elf.SectionName(sec) != ".init_array" {
+			continue
+		}
+		sym, _, ok := layout.symbolAt(sec.Addr)
+		if !ok {
+			continue
+		}
+		m.InitArray = sec.Addr
+		m.InitArraySize = sec.Size
+		m.InitArraySymbol = sym
+		break
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		return 0, 0, err
+		return err
 	}
-	abs = strings.ReplaceAll(abs, `\`, `\\`)
-	abs = strings.ReplaceAll(abs, `"`, `\"`)
-	cSrc := fmt.Sprintf(`/* Auto-generated by DeStruct: original ELF load image.
- * The decompiled C uses DS_ADDR(orig_va) to access this blob.
- */
-__asm__(
-    ".section .data\n"
-    ".balign 4096\n"
-    ".global ds_image\n"
-    "ds_image:\n"
-    ".incbin \"%s\"\n"
-    ".byte 0\n"
-);
-`, abs)
-	if err := os.WriteFile(filepath.Join(dir, "image.c"), []byte(cSrc), 0o644); err != nil {
-		return 0, 0, err
-	}
-	return base, size, nil
+	return atomicfile.WriteFile(filepath.Join(dir, "manifest.json"), append(data, '\n'), 0o644)
 }

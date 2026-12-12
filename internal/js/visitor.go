@@ -150,8 +150,10 @@ func transformExpr(e tjs.IExpr) tjs.IExpr {
 	switch e := e.(type) {
 	case *tjs.UnaryExpr:
 		e.X = transformExpr(e.X)
-		if folded, ok := foldUnary(e); ok {
-			return folded
+		if e.Op == tjs.NotToken {
+			if truthy, ok := staticTruthiness(e.X); ok {
+				return boolLiteral(!truthy)
+			}
 		}
 
 	case *tjs.BinaryExpr:
@@ -306,28 +308,6 @@ func transformArgs(args *tjs.Args) {
 	}
 }
 
-// foldUnary applies unary constant folding to e and reports whether it was
-// replaced:
-//
-//	!x      -> true/false literal, when x's truthiness is statically known
-//	void 0  -> undefined
-func foldUnary(e *tjs.UnaryExpr) (tjs.IExpr, bool) {
-	switch e.Op {
-	case tjs.NotToken:
-		if truthy, ok := staticTruthiness(e.X); ok {
-			return boolLiteral(!truthy), true
-		}
-	case tjs.VoidToken:
-		// `void <numeric zero>` evaluates with no side effects and always
-		// yields undefined; v1 rewrites the canonical void 0 form and its
-		// numeric spellings (void 0x0, void -0, ...).
-		if v, ok := literalNumber(e.X); ok && v == 0 {
-			return undefinedVar(), true
-		}
-	}
-	return e, false
-}
-
 // foldBinary folds arithmetic between two numeric literals (`1+2` -> `3`).
 // Results that are NaN or infinite are left alone: representing them would
 // require Infinity/NaN references rather than literals, which is beyond v1.
@@ -370,16 +350,12 @@ func foldBinary(e *tjs.BinaryExpr) (tjs.IExpr, bool) {
 // Only side-effect-free expressions are considered, because folding a `!`
 // removes the operand along with everything it would have evaluated: anything
 // that could call code or trigger a getter must be left for the runtime.
+// Identifiers such as `undefined` and `NaN`, and the `this` expression,
+// depend on the execution context.
 func staticTruthiness(e tjs.IExpr) (bool, bool) {
 	switch e := e.(type) {
 	case *tjs.LiteralExpr:
 		return literalTruthiness(e)
-
-	case *tjs.Var:
-		switch string(e.Data) {
-		case "undefined", "NaN":
-			return false, true
-		}
 
 	case *tjs.ArrayExpr:
 		// Arrays are always truthy. Only the empty literal is guaranteed
@@ -399,9 +375,12 @@ func staticTruthiness(e tjs.IExpr) (bool, bool) {
 		return true, true
 
 	case *tjs.UnaryExpr:
-		// Parser and folds represent signed numbers as unary +/- over a
-		// literal.
-		if e.Op == tjs.NegToken || e.Op == tjs.PosToken {
+		switch e.Op {
+		case tjs.VoidToken:
+			if _, ok := literalNumber(e.X); ok {
+				return false, true
+			}
+		case tjs.NegToken, tjs.PosToken:
 			if v, ok := literalNumber(e); ok && !math.IsNaN(v) {
 				return v != 0, true
 			}
@@ -415,7 +394,7 @@ func staticTruthiness(e tjs.IExpr) (bool, bool) {
 
 func literalTruthiness(lit *tjs.LiteralExpr) (bool, bool) {
 	switch lit.TokenType {
-	case tjs.TrueToken, tjs.ThisToken, tjs.RegExpToken:
+	case tjs.TrueToken, tjs.RegExpToken:
 		return true, true
 	case tjs.FalseToken, tjs.NullToken:
 		return false, true
@@ -491,11 +470,6 @@ func boolLiteral(b bool) *tjs.LiteralExpr {
 		return &tjs.LiteralExpr{TokenType: tjs.TrueToken, Data: []byte("true")}
 	}
 	return &tjs.LiteralExpr{TokenType: tjs.FalseToken, Data: []byte("false")}
-}
-
-// undefinedVar returns a reference to the global `undefined`.
-func undefinedVar() *tjs.Var {
-	return &tjs.Var{Data: []byte("undefined")}
 }
 
 // numberLiteral builds a literal for a folded numeric result. Integer results

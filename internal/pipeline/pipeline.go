@@ -80,10 +80,10 @@ type Pipeline struct {
 	// codeContains reports whether an address lies in an executable
 	// section of the ELF currently being decompiled.
 	codeContains func(uint64) bool
-	// elfImageBase/elfImageSize describe the original load image emitted
-	// alongside split output for absolute-address reconstruction.
-	elfImageBase uint64
-	elfImageSize uint64
+	// data is the reconstructed non-code data layout emitted alongside
+	// the decompiled functions. Address references resolve to these
+	// generated C objects instead of a copy of the original load image.
+	data *dataLayout
 	// functionPtr maps an address to the C symbol of a lifted or imported
 	// function, for function-pointer arguments and tables.
 	functionPtr func(uint64) (string, bool)
@@ -226,11 +226,8 @@ func (p *Pipeline) decompileAndGenerateJVM(ctx context.Context) error {
 	}
 	fmt.Printf("Found %d classes in %s\n", total, filepath.Base(p.opts.Input))
 
-	// Stream the .jar one class at a time: read -> parse -> decompile ->
-	// write .java -> discard, before moving to the next entry. This is
-	// what keeps memory use flat regardless of how many classes the .jar
-	// contains, instead of holding every class's parsed bytecode and
-	// decompiled AST in memory simultaneously.
+	// Stream the .jar one class at a time. The generator retains a nested
+	// class until it writes the enclosing class's source file.
 	//
 	// current* below is watched by a background goroutine so that if any
 	// single class's parse/decompile/generate ever takes an unusually
@@ -308,6 +305,9 @@ func (p *Pipeline) decompileAndGenerateJVM(ctx context.Context) error {
 	<-watchdogDone
 
 	if err != nil {
+		return fmt.Errorf("decompilation: %w", err)
+	}
+	if err := gen.FlushNestedClasses(ctx); err != nil {
 		return fmt.Errorf("decompilation: %w", err)
 	}
 
@@ -767,8 +767,9 @@ func (p *Pipeline) decompileELFArm64(ctx context.Context) error {
 		defer f.Abort()
 	}
 
-	// Reconstruct the original load image so absolute addresses in the
-	// lifted code can index real data instead of unmapped host memory.
+	// Reconstruct non-code data as generated C objects. Address
+	// references resolve to these arrays instead of a copy of the
+	// original load image; executable bytes are never emitted.
 	imageDir := p.opts.Output
 	if p.opts.SplitFunctions {
 		imageDir = splitDir
@@ -776,22 +777,26 @@ func (p *Pipeline) decompileELFArm64(ctx context.Context) error {
 	if ierr := writeRuntimeSupport(imageDir); ierr != nil {
 		fmt.Fprintf(os.Stderr, "warning: cannot write TLS support file: %v\n", ierr)
 	}
-	p.elfImageBase, p.elfImageSize = 0, 0
-	if imgBase, imgSize, ierr := writeELFImage(elf, imageDir); ierr != nil {
-		fmt.Fprintf(os.Stderr, "warning: cannot write ELF image: %v\n", ierr)
-	} else if imgSize > 0 {
-		p.elfImageBase, p.elfImageSize = imgBase, imgSize
-		fmt.Printf("Reconstructed %d MiB load image (base 0x%x) for absolute addresses\n", imgSize>>20, imgBase)
+	p.data = buildDataLayout(elf)
+	if ierr := writeDataSections(imageDir, p.data); ierr != nil {
+		return fmt.Errorf("write reconstructed data: %w", ierr)
 	}
+	fmt.Printf("Reconstructed %d data objects (%d bytes) for absolute addresses\n",
+		len(p.data.chunks), dataLayoutSize(p.data))
 
 	// The unified pseudo-C mode is a self-contained translation unit:
 	// fixed-width integer includes plus one function definition per
-	// lifted symbol. No IL2CPP class header is generated.
+	// lifted symbol. Split output shares one generated ds_prelude.h.
 	if f != nil {
-		if p.elfImageSize > 0 {
-			arm64lift.WriteCFilePreambleWithImage(f, baseName, p.elfImageBase, p.elfImageSize)
-		} else {
-			arm64lift.WriteCFilePreamble(f, baseName)
+		arm64lift.WriteCFilePreamble(f, baseName)
+		for _, decl := range p.data.decls() {
+			fmt.Fprintln(f, decl)
+		}
+		fmt.Fprintln(f)
+	}
+	if p.opts.SplitFunctions {
+		if ierr := writeSplitPrelude(splitDir, baseName, p.data); ierr != nil {
+			return fmt.Errorf("write shared preamble: %w", ierr)
 		}
 	}
 
@@ -830,6 +835,44 @@ func (p *Pipeline) decompileELFArm64(ctx context.Context) error {
 		if split > 0 {
 			fmt.Printf("Split coarse unwind gaps - recovered %d additional functions (%d total)\n", split, len(candidates))
 		}
+		// .init_array/.fini_array entries are authoritative function
+		// pointers: every nonzero slot is a constructor/destructor entry
+		// even without a BTI pad or an unwind FDE.
+		var ctors int
+		candidates, resolver, ctors = addInitArrayTargets(ctx, candidates, elf, d, resolver)
+		if ctors > 0 {
+			fmt.Printf("Recovered %d init/fini array targets (%d total)\n", ctors, len(candidates))
+		}
+		// Jump-table case bodies are BTI J landing pads reached only
+		// through indirection, so no call/prologue/branch heuristic
+		// necessarily finds them. Expose them as overlapping function
+		// aliases: the dispatcher's switch and the DS_TARGET resolver
+		// both need a real C symbol at the exact table target.
+		var entries int
+		candidates, resolver, entries = addJumpTableEntryCandidates(ctx, candidates, elf, d, resolver)
+		if entries > 0 {
+			fmt.Printf("Recovered %d jump-table entry points (%d total)\n", entries, len(candidates))
+		}
+		// Direct branches that leave their own recovered range are tail
+		// calls or outlined case bodies. Promote them too, and repeat
+		// until no new target appears (each round can expose another
+		// branch in the newly recovered fragment).
+		totalCross := 0
+		for pass := 0; pass < 32; pass++ {
+			var cross int
+			candidates, resolver, cross = addCrossFunctionBranchTargets(ctx, candidates, elf, d, resolver)
+			if cross == 0 {
+				break
+			}
+			totalCross += cross
+		}
+		if totalCross > 0 {
+			fmt.Printf("Recovered %d cross-function branch targets (%d total)\n", totalCross, len(candidates))
+		}
+	}
+
+	if mErr := writeBuildManifest(imageDir, elf, candidates, p.data); mErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: cannot write manifest.json: %v\n", mErr)
 	}
 
 	// Jump-table case bodies and similar compiler-outlined entries read
@@ -876,17 +919,16 @@ func (p *Pipeline) decompileELFArm64(ctx context.Context) error {
 		return name, true
 	}
 
-	// Apply the original image's relative relocations so data pointers in
-	// the blob (vtables, init_array, string tables) become host pointers,
-	// and function pointers become addresses of lifted sub_* functions.
-	if p.elfImageSize > 0 {
-		if n, rerr := writeImageRelocations(ctx, elf, imageDir, p.elfImageBase, p.elfImageSize, candidates); rerr != nil {
-			fmt.Fprintf(os.Stderr, "warning: cannot write image relocations: %v\n", rerr)
-		} else if n > 0 {
-			fmt.Printf("Applied %d relative relocations to the load image\n", n)
-		}
+	// Apply the original relocations to the generated data objects so
+	// pointers in vtables/init arrays/string tables address the
+	// reconstructed arrays, and function pointers become addresses of
+	// lifted sub_* functions.
+	if n, rerr := writeImageRelocations(ctx, elf, imageDir, p.data, candidates); rerr != nil {
+		fmt.Fprintf(os.Stderr, "warning: cannot write image relocations: %v\n", rerr)
+	} else if n > 0 {
+		fmt.Printf("Applied %d relative relocations to the reconstructed data\n", n)
 	}
-	if err := writeTargetResolver(imageDir, candidates, p.elfImageBase, p.elfImageSize); err != nil {
+	if err := writeTargetResolver(imageDir, candidates); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: cannot write target resolver: %v\n", err)
 	}
 
@@ -979,8 +1021,7 @@ func (p *Pipeline) decompileELFArm64(ctx context.Context) error {
 					ParamNames:          c.params,
 					ParamTypes:          c.paramTypes,
 					ReturnType:          c.returnType,
-					ImageBase:           p.elfImageBase,
-					HasImage:            p.elfImageSize > 0,
+					DataAddr:            p.data.lookup,
 					FunctionPtr:         p.functionPtr,
 				})
 				fmt.Fprintln(f)
@@ -1155,11 +1196,7 @@ func (p *Pipeline) writeSplitFunction(
 	}
 	defer outF.Abort()
 
-	if p.elfImageSize > 0 {
-		arm64lift.WriteCFilePreambleWithImage(outF, filepath.Base(p.opts.Input), p.elfImageBase, p.elfImageSize)
-	} else {
-		arm64lift.WriteCFilePreamble(outF, filepath.Base(p.opts.Input))
-	}
+	arm64lift.WriteCFileInclude(outF, filepath.Base(p.opts.Input), "ds_prelude.h")
 
 	var result splitFuncResult
 	func() {
@@ -1198,8 +1235,7 @@ func (p *Pipeline) writeSplitFunction(
 			ParamNames:          c.params,
 			ParamTypes:          c.paramTypes,
 			ReturnType:          c.returnType,
-			ImageBase:           p.elfImageBase,
-			HasImage:            p.elfImageSize > 0,
+			DataAddr:            p.data.lookup,
 			FunctionPtr:         p.functionPtr,
 		})
 		fmt.Fprintln(outF)

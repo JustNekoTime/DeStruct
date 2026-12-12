@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/destruct/destruct/internal/native"
@@ -200,6 +201,71 @@ func TestValidateInputSignature(t *testing.T) {
 		if err := p.validateInputSignature(); err == nil {
 			t.Errorf("expected signature failure for %s", name)
 		}
+	}
+}
+
+func TestDecompileJARPreservesNestedClasses(t *testing.T) {
+	const base = "com/aitechnologydev/nestloader/gui/AccountManagerScreen"
+	fixture, err := zip.OpenReader("../jvm/testdata/NestLoader.jar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	entries := make(map[string]*zip.File)
+	for _, entry := range fixture.File {
+		entries[entry.Name] = entry
+	}
+
+	tests := []struct {
+		name        string
+		classes     []string
+		outputClass string
+		declaration string
+	}{
+		{"outer first", []string{base, base + "$Account"}, base, "class Account "},
+		{"inner first", []string{base + "$Account", base}, base, "class Account "},
+		{"missing outer", []string{base + "$Account"}, base + "$Account", "class AccountManagerScreen$Account "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var archive bytes.Buffer
+			w := zip.NewWriter(&archive)
+			for _, class := range tt.classes {
+				entry := entries[class+".class"]
+				if entry == nil {
+					t.Fatalf("fixture is missing %s.class", class)
+				}
+				if err := w.Copy(entry); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			input := filepath.Join(dir, "classes.jar")
+			if err := os.WriteFile(input, archive.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(dir, "java")
+			if err := New(Options{Input: input, Output: out, Format: FormatJVM}).Run(); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(out, filepath.FromSlash(tt.outputClass+".java"))
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), tt.declaration) {
+				t.Errorf("%s is missing %q", path, tt.declaration)
+			}
+			if tt.outputClass == base {
+				inner := filepath.Join(out, filepath.FromSlash(base+"$Account.java"))
+				if _, err := os.Stat(inner); !os.IsNotExist(err) {
+					t.Errorf("expected the member only in its enclosing class, got stat error %v for %s", err, inner)
+				}
+			}
+		})
 	}
 }
 

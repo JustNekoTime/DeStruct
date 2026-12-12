@@ -206,7 +206,7 @@ func renderSwitch(w io.Writer, v *ir.SwitchStmt, depth int, indent string) {
 // per-binary headers.
 func WriteCFilePreamble(w io.Writer, sourceName string) {
 	sourceName = strings.ReplaceAll(sourceName, "*/", "* /")
-	fmt.Fprintf(w, "/*\n * DeStruct pseudo-C output for %s.\n * Unified --emit-pseudo mode: syntactically valid C, generated for\n * analysis/recompilation only (not intended to link as-is).\n */\n", sourceName)
+	fmt.Fprintf(w, "/*\n * DeStruct pseudo-C output for %s.\n * Unified --emit-pseudo mode: syntactically valid C, generated for\n * analysis and self-contained recompilation.\n */\n", sourceName)
 	io.WriteString(w, "#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n\n")
 	io.WriteString(w, "#if defined(__SIZEOF_INT128__)\ntypedef unsigned __int128 ds_uint128;\n#else\ntypedef struct { uint64_t lo; uint64_t hi; } ds_uint128;\n#endif\n\n")
 	// Virtual-dispatch helper. The body is exactly the lifted shape:
@@ -350,13 +350,18 @@ type CRenderOptions struct {
 	ReturnType string
 	// ImageBase, when HasImage is true, is the lowest virtual address of
 	// the original ELF load image. Absolute address constants render as
-	// DS_ADDR(orig), indexing the ds_image blob linked by elf recompile
-	// instead of pointing at an unmapped host address.
+	// DS_ADDR(orig), indexing a reconstructed image. Kept for callers
+	// that still emit the legacy single-blob layout.
 	ImageBase uint64
 	HasImage  bool
+	// DataAddr resolves an original data address to a generated C
+	// object expression, e.g. ((uintptr_t)(ds_rodata_0 + 0x40)). When
+	// set it takes precedence over HasImage, so the recompiled program
+	// does not need a copy of the original load image.
+	DataAddr func(uint64) (string, bool)
 	// FunctionPtr resolves an address that names a callable entry point
 	// to its emitted C symbol. Such addresses render as &sub_<addr> /
-	// &ext_<name> instead of a pointer into the image blob.
+	// &ext_<name> instead of a pointer into reconstructed data.
 	FunctionPtr func(uint64) (string, bool)
 }
 
@@ -372,12 +377,10 @@ func RenderCFunction(w io.Writer, name string, stmts []ir.Stmt) {
 // uint64_t rather than void because liftRet emits "return <value>" for
 // functions whose result is read in w0/x0.
 func RenderCFunctionWithOptions(w io.Writer, name string, stmts []ir.Stmt, opts CRenderOptions) {
-	if opts.SimplifyVTableCalls || opts.ReduceGotos {
-		stmts = OptimizeForC(stmts, COptimizerOptions{
-			SimplifyVTableCalls: opts.SimplifyVTableCalls,
-			ReduceGotos:         opts.ReduceGotos,
-		})
-	}
+	stmts = OptimizeForC(stmts, COptimizerOptions{
+		SimplifyVTableCalls: opts.SimplifyVTableCalls,
+		ReduceGotos:         opts.ReduceGotos,
+	})
 	r := newCRenderer(name)
 	r.offsets = opts.Offsets
 	r.offsetComments = opts.OffsetComments && opts.Offsets != nil
@@ -389,8 +392,11 @@ func RenderCFunctionWithOptions(w io.Writer, name string, stmts []ir.Stmt, opts 
 	r.returnType = opts.ReturnType
 	r.imageBase = opts.ImageBase
 	r.hasImage = opts.HasImage
+	r.dataAddr = opts.DataAddr
 	r.functionPtr = opts.FunctionPtr
+	r.rawAddrs = 0
 	r.scanStmts(stmts)
+	r.stackBuffer = usesLocalVar(stmts, "sp") && !usesLocalVar(stmts, dsOutlinedSP)
 
 	var body bytes.Buffer
 	r.stmtList(&body, stmts, 1)
@@ -456,7 +462,10 @@ type cRenderer struct {
 	addressComments bool
 	imageBase       uint64
 	hasImage        bool
+	dataAddr        func(uint64) (string, bool)
 	functionPtr     func(uint64) (string, bool)
+	rawAddrs        int
+	stackBuffer     bool
 }
 
 func newCRenderer(name string) *cRenderer {
@@ -705,11 +714,29 @@ func (r *cRenderer) writeDecls(w io.Writer) {
 	for _, typ := range typeOrder {
 		seen[typ] = true
 		names := groups[typ]
+		if r.stackBuffer {
+			kept := names[:0]
+			for _, name := range names {
+				if name != "sp" {
+					kept = append(kept, name)
+				}
+			}
+			names = kept
+		}
 		if len(names) == 0 {
 			continue
 		}
 		sort.Strings(names)
 		fmt.Fprintf(w, "    %s %s;\n", typ, initializedDeclList(names, typ))
+	}
+	if r.stackBuffer {
+		// A function that uses sp as a real pointer (stack arrays,
+		// aliased frame pointers, outlined helpers) needs actual
+		// storage; declaring sp = 0 made every such access a null
+		// dereference. The buffer is centered so negative and positive
+		// frame offsets both stay in bounds.
+		io.WriteString(w, "    unsigned char ds_stack_frame[0x10000] __attribute__((aligned(16)));\n")
+		io.WriteString(w, "    uintptr_t sp = (uintptr_t)(ds_stack_frame + 0x8000);\n")
 	}
 	// Any unexpected declaration type (a VarDeclStmt-inferred type, say)
 	// still gets a deterministic line rather than being dropped.
@@ -1154,8 +1181,12 @@ func (r *cRenderer) exprParen(e ir.Expr) string {
 // as the DS_TLS_BASE macro instead of a numeric address.
 const dsTLSBaseLabel = "DS_TLS_BASE"
 
-// addrExpr renders an AddrLit. With an image blob attached it indexes the
-// original ELF load image; otherwise it stays a plain numeric pointer.
+// addrExpr renders an AddrLit. The precedence is: symbolic TLS/outlined
+// addresses, then a decompiled function entry, then a generated data
+// object, then the legacy whole-image blob, then a plain numeric pointer.
+// Inside a DS_TARGET argument rawAddrs keeps code bases numeric: the
+// resolver expects original virtual addresses, not linked C function
+// addresses plus a table offset.
 func (r *cRenderer) addrExpr(v *ir.AddrLit) string {
 	if v.Label == dsTLSBaseLabel {
 		return dsTLSBaseLabel
@@ -1163,7 +1194,8 @@ func (r *cRenderer) addrExpr(v *ir.AddrLit) string {
 	if v.Label == dsOutlinedStackLabel || v.Label == dsOutlinedStackSP {
 		return v.Label
 	}
-	if r.functionPtr != nil {
+	raw := r.rawAddrs > 0
+	if !raw && r.functionPtr != nil {
 		if name, ok := r.functionPtr(v.Value); ok && name != "" {
 			r.calls[name] = true
 			s := "(uintptr_t)&" + name
@@ -1173,8 +1205,16 @@ func (r *cRenderer) addrExpr(v *ir.AddrLit) string {
 			return s
 		}
 	}
+	if !raw && r.dataAddr != nil {
+		if s, ok := r.dataAddr(v.Value); ok && s != "" {
+			if r.addressComments && v.Value >= 0x10000 {
+				s += " /* ADDR */"
+			}
+			return s
+		}
+	}
 	var s string
-	if r.hasImage {
+	if r.hasImage && !raw {
 		s = fmt.Sprintf("DS_ADDR(0x%x)", v.Value)
 	} else {
 		s = fmt.Sprintf("((uintptr_t)0x%x)", v.Value)
@@ -1371,6 +1411,17 @@ func (r *cRenderer) expr(e ir.Expr) string {
 		fn := r.callName(v.Name)
 		return fn + "(" + r.callArgs(fn, args) + ")"
 	case *ir.StaticMethodCall:
+		if v.Method == "DS_TARGET" && len(v.Args) > 0 {
+			r.rawAddrs++
+			target := r.expr(v.Args[0])
+			r.rawAddrs--
+			rest := make([]string, 0, len(v.Args)-1)
+			for _, a := range v.Args[1:] {
+				rest = append(rest, r.expr(a))
+			}
+			parts := append([]string{target}, rest...)
+			return r.callName(v.Method) + "(" + strings.Join(parts, ", ") + ")"
+		}
 		if v.Method == "CALL_VTABLE" && len(v.Args) >= 2 {
 			off := "0x0"
 			switch o := v.Args[1].(type) {
@@ -1542,4 +1593,126 @@ func cTypeName(t ir.Type) string {
 	default:
 		return "uint64_t"
 	}
+}
+
+// WriteCFileInclude writes the short per-function prologue used by split
+// output when the shared preamble lives in ds_prelude.h.
+func WriteCFileInclude(w io.Writer, sourceName, header string) {
+	sourceName = strings.ReplaceAll(sourceName, "*/", "* /")
+	header = strings.ReplaceAll(header, `"`, "")
+	fmt.Fprintf(w, "/*\n * DeStruct pseudo-C output for %s.\n * Split mode: the shared declarations live in %s.\n */\n", sourceName, header)
+	fmt.Fprintf(w, "#include \"%s\"\n\n", header)
+}
+
+// usesLocalVar reports whether name appears as a LocalVar anywhere in the
+// statement tree. It is only used to decide whether sp needs real stack
+// storage in the C output.
+func usesLocalVar(stmts []ir.Stmt, name string) bool {
+	for _, s := range stmts {
+		if stmtUsesLocalVar(s, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtUsesLocalVar(s ir.Stmt, name string) bool {
+	switch v := s.(type) {
+	case *ir.IfStmt:
+		return exprUsesLocalVar(v.Cond, name) || blockUsesLocalVar(v.Then, name) || blockUsesLocalVar(v.Else, name)
+	case *ir.WhileStmt:
+		return exprUsesLocalVar(v.Cond, name) || blockUsesLocalVar(v.Body, name)
+	case *ir.DoWhileStmt:
+		return exprUsesLocalVar(v.Cond, name) || blockUsesLocalVar(v.Body, name)
+	case *ir.ForStmt:
+		return stmtUsesLocalVar(v.Init, name) || exprUsesLocalVar(v.Cond, name) ||
+			stmtUsesLocalVar(v.Post, name) || blockUsesLocalVar(v.Body, name)
+	case *ir.SwitchStmt:
+		if exprUsesLocalVar(v.Target, name) {
+			return true
+		}
+		for _, c := range v.Cases {
+			if c != nil && blockUsesLocalVar(c.Body, name) {
+				return true
+			}
+		}
+		return blockUsesLocalVar(v.Default, name)
+	case *ir.TryStmt:
+		if blockUsesLocalVar(v.Body, name) || blockUsesLocalVar(v.Finally, name) {
+			return true
+		}
+		for _, c := range v.Catches {
+			if c != nil && blockUsesLocalVar(c.Body, name) {
+				return true
+			}
+		}
+		return false
+	case *ir.AssignStmt:
+		return exprUsesLocalVar(v.Target, name) || exprUsesLocalVar(v.Value, name)
+	case *ir.ReturnStmt:
+		return exprUsesLocalVar(v.Value, name)
+	case *ir.ExprStmt:
+		return exprUsesLocalVar(v.Expr, name)
+	case *ir.VarDeclStmt:
+		return v.Name == name || exprUsesLocalVar(v.Init, name)
+	case *ir.BlockStmt:
+		return blockUsesLocalVar(v.Block, name)
+	case *ir.ThrowStmt:
+		return exprUsesLocalVar(v.Value, name)
+	}
+	return false
+}
+
+func blockUsesLocalVar(b *ir.Block, name string) bool {
+	if b == nil {
+		return false
+	}
+	return usesLocalVar(b.Statements, name)
+}
+
+func exprUsesLocalVar(e ir.Expr, name string) bool {
+	if e == nil {
+		return false
+	}
+	switch v := e.(type) {
+	case *ir.LocalVar:
+		return v.Name == name
+	case *ir.BinaryExpr:
+		return exprUsesLocalVar(v.Left, name) || exprUsesLocalVar(v.Right, name)
+	case *ir.UnaryExpr:
+		return exprUsesLocalVar(v.Expr, name)
+	case *ir.TernaryExpr:
+		return exprUsesLocalVar(v.Cond, name) || exprUsesLocalVar(v.TrueExpr, name) || exprUsesLocalVar(v.FalseExpr, name)
+	case *ir.CastExpr:
+		return exprUsesLocalVar(v.Expr, name)
+	case *ir.FieldAccess:
+		return exprUsesLocalVar(v.Object, name)
+	case *ir.ArrayAccess:
+		return exprUsesLocalVar(v.Array, name) || exprUsesLocalVar(v.Index, name)
+	case *ir.MethodCall:
+		if exprUsesLocalVar(v.Object, name) {
+			return true
+		}
+		return exprListUsesLocalVar(v.Args, name)
+	case *ir.StaticMethodCall:
+		return exprListUsesLocalVar(v.Args, name)
+	case *ir.IndirectCall:
+		return exprUsesLocalVar(v.Callee, name) || exprListUsesLocalVar(v.Args, name)
+	case *ir.NewExpr:
+		return exprListUsesLocalVar(v.Args, name)
+	case *ir.NewArrayExpr:
+		return exprUsesLocalVar(v.Size, name)
+	case *ir.ArrayInitExpr:
+		return exprListUsesLocalVar(v.Elems, name)
+	}
+	return false
+}
+
+func exprListUsesLocalVar(list []ir.Expr, name string) bool {
+	for _, e := range list {
+		if exprUsesLocalVar(e, name) {
+			return true
+		}
+	}
+	return false
 }

@@ -300,7 +300,7 @@ func ensureVerifyDriver(ctx context.Context, decDir string, functions []verifyFu
 	for _, f := range files {
 		base := filepath.Base(f)
 		switch base {
-		case "stubs.c", "verify_driver.c", "verify_stubs.c":
+		case "stubs.c", "verify_driver.c", "verify_stubs.c", "ds_entry.c":
 			continue
 		}
 		compile = append(compile, f)
